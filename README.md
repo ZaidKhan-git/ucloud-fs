@@ -35,30 +35,30 @@ cd ucloud-fs
 ```
 Link your Google Drive account using OAuth 2.0 PKCE loopback:
 ```powershell
-ucloud-fs.exe login
+.\ucloud-fs.exe login
 ```
 *(Your default web browser will open to Google's **Account Chooser** screen. You can select any of your authorized Google accounts or add a new account to link).*
 
 To link additional accounts to the unified storage pool:
 ```powershell
-ucloud-fs.exe add-account
+.\ucloud-fs.exe add-account
 ```
 
 ### 2. Check Storage & Account Status
 Verify all linked accounts and their real-time Google Drive storage quotas:
 ```powershell
-ucloud-fs.exe status
+.\ucloud-fs.exe status
 ```
 
 ### 3. Mount the Virtual Drive
 Mount the unified filesystem onto a virtual drive letter (default `X:`):
 ```powershell
-ucloud-fs.exe mount X:
+.\ucloud-fs.exe mount X:
 ```
 
 Custom volume label options:
 ```powershell
-ucloud-fs.exe mount X: --volume-label "CloudPool"
+.\ucloud-fs.exe mount X: --volume-label "CloudPool"
 ```
 
 Open Windows Explorer to browse `X:` as a standard local drive!
@@ -138,13 +138,13 @@ You can set your credentials as primary using any of the following methods:
 
 - **Method A: CLI Configuration Command (Recommended)**:
   ```powershell
-  ucloud-fs.exe set-credentials --client-id "<YOUR_CLIENT_ID>" --client-secret "<YOUR_CLIENT_SECRET>"
+  .\ucloud-fs.exe set-credentials --client-id "<YOUR_CLIENT_ID>" --client-secret "<YOUR_CLIENT_SECRET>"
   ```
   *(Or run `ucloud-fs.exe set-credentials` without arguments to enter them interactively).*
 
 - **Method B: Pass During Initial Login**:
   ```powershell
-  ucloud-fs.exe login --client-id "<YOUR_CLIENT_ID>" --client-secret "<YOUR_CLIENT_SECRET>"
+  .\ucloud-fs.exe login --client-id "<YOUR_CLIENT_ID>" --client-secret "<YOUR_CLIENT_SECRET>"
   ```
   `ucloud-fs` will link your account and automatically persist these credentials as primary for all future account additions (`add-account`) and background token refreshes.
 
@@ -160,7 +160,7 @@ You can set your credentials as primary using any of the following methods:
 #### Reverting to Built-in Defaults
 If you ever want to clear your custom credentials and revert to the built-in defaults:
 ```powershell
-ucloud-fs.exe set-credentials --reset
+.\ucloud-fs.exe set-credentials --reset
 ```
 
 ---

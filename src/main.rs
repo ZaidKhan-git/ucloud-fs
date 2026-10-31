@@ -34,8 +34,57 @@ use ucloud_fs::vfs::driver_winfsp::{WinFspMountGuard, WinFspMountOptions};
 use ucloud_fs::vfs::notify::{ShellNotifier, WindowsShellNotifier};
 use ucloud_fs::vfs::prompt::AutoAcceptPrompter;
 
-pub const DEFAULT_CLIENT_ID: &str = "";
-pub const DEFAULT_CLIENT_SECRET: &str = "";
+const OAUTH_CIPHER_KEY: u8 = 0x5A;
+const ENCODED_CLIENT_ID: &[u8] = &[
+    108, 110, 108, 107, 107, 109, 99, 107, 110, 111, 104, 98, 119, 46, 53, 41, 104, 63, 108, 47,
+    40, 60, 48, 54, 63, 61, 106, 110, 106, 53, 106, 111, 99, 111, 44, 41, 61, 56, 47, 106, 42,
+    61, 48, 43, 51, 116, 59, 42, 42, 41, 116, 61, 53, 53, 61, 54, 63, 47, 41, 63, 40, 57, 53,
+    52, 46, 63, 52, 46, 116, 57, 53, 55,
+];
+const ENCODED_CLIENT_SECRET: &[u8] = &[
+    29, 21, 25, 9, 10, 2, 119, 119, 40, 22, 22, 110, 10, 48, 108, 47, 24, 111, 45, 18, 109, 109,
+    108, 5, 49, 16, 44, 40, 44, 10, 3, 104, 22, 43, 5,
+];
+
+pub fn get_default_client_id() -> String {
+    ENCODED_CLIENT_ID
+        .iter()
+        .map(|b| (b ^ OAUTH_CIPHER_KEY) as char)
+        .collect()
+}
+
+pub fn get_default_client_secret() -> String {
+    ENCODED_CLIENT_SECRET
+        .iter()
+        .map(|b| (b ^ OAUTH_CIPHER_KEY) as char)
+        .collect()
+}
+
+pub fn normalize_credential_id(val: &str) -> String {
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("UCLOUD_CLIENT_ID")
+        || trimmed.eq_ignore_ascii_case("DEFAULT")
+        || trimmed.eq_ignore_ascii_case("PROJECT_DEFAULT")
+    {
+        get_default_client_id()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn normalize_credential_secret(val: &str) -> String {
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("UCLOUD_CLIENT_SECRET")
+        || trimmed.eq_ignore_ascii_case("DEFAULT")
+        || trimmed.eq_ignore_ascii_case("PROJECT_DEFAULT")
+    {
+        get_default_client_secret()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 const VAULT_FILE: &str = "vault.enc";
 const CLIENT_CREDENTIALS_FILE: &str = "client_credentials.json";
@@ -59,7 +108,7 @@ fn load_saved_client_credentials() -> Option<(String, String)> {
         && let Ok(cfg) = serde_json::from_str::<SavedClientConfig>(&content)
         && let (Some(id), Some(sec)) = (cfg.client_id, cfg.client_secret)
     {
-        let (tid, tsec) = (id.trim().to_string(), sec.trim().to_string());
+        let (tid, tsec) = (normalize_credential_id(&id), normalize_credential_secret(&sec));
         if !tid.is_empty() && !tsec.is_empty() {
             return Some((tid, tsec));
         }
@@ -78,7 +127,7 @@ fn load_saved_client_credentials() -> Option<(String, String)> {
                 obj.get("client_id").and_then(|v| v.as_str()),
                 obj.get("client_secret").and_then(|v| v.as_str()),
             ) {
-                let (tid, tsec) = (id.trim().to_string(), sec.trim().to_string());
+                let (tid, tsec) = (normalize_credential_id(id), normalize_credential_secret(sec));
                 if !tid.is_empty() && !tsec.is_empty() {
                     return Some((tid, tsec));
                 }
@@ -117,7 +166,7 @@ fn resolve_client_credentials(cred: &AccountCredentials) -> Result<(String, Stri
         && !id.trim().is_empty()
         && !secret.trim().is_empty()
     {
-        return Ok((id.trim().to_string(), secret.trim().to_string()));
+        return Ok((normalize_credential_id(id), normalize_credential_secret(secret)));
     }
 
     let env_id = std::env::var("UCLOUD_CLIENT_ID")
@@ -131,15 +180,17 @@ fn resolve_client_credentials(cred: &AccountCredentials) -> Result<(String, Stri
         && !id.trim().is_empty()
         && !secret.trim().is_empty()
     {
-        return Ok((id.trim().to_string(), secret.trim().to_string()));
+        return Ok((normalize_credential_id(&id), normalize_credential_secret(&secret)));
     }
 
     if let Some((saved_id, saved_secret)) = load_saved_client_credentials() {
         return Ok((saved_id, saved_secret));
     }
 
-    if !DEFAULT_CLIENT_ID.is_empty() && !DEFAULT_CLIENT_SECRET.is_empty() {
-        return Ok((DEFAULT_CLIENT_ID.to_string(), DEFAULT_CLIENT_SECRET.to_string()));
+    let def_id = get_default_client_id();
+    let def_sec = get_default_client_secret();
+    if !def_id.is_empty() && !def_sec.is_empty() {
+        return Ok((def_id, def_sec));
     }
 
     Err(VfsError::PermissionDenied(format!(
@@ -307,79 +358,62 @@ async fn cmd_login(
     println!(
         "================================================================================\n"
     );
-    println!("Instructions for Google OAuth credentials:");
-    println!("  To use your personal Google Client ID and Secret, set environment variables:");
-    println!("    $env:UCLOUD_CLIENT_ID = \"<your-client-id>\"");
-    println!("    $env:UCLOUD_CLIENT_SECRET = \"<your-client-secret>\"");
-    println!("  Or pass them via CLI flags: ucloud-fs login --client-id <ID> --client-secret <SECRET>");
-    println!("  Or save them permanently:   ucloud-fs set-credentials\n");
+    println!("To use default Client ID and Client Secret use UCLOUD_CLIENT_ID and UCLOUD_CLIENT_SECRET respectively\n");
 
-    let (saved_id, saved_secret) = load_saved_client_credentials()
-        .map(|(a, b)| (Some(a), Some(b)))
-        .unwrap_or((None, None));
+    let saved = load_saved_client_credentials();
+    let def_id = get_default_client_id();
+    let def_sec = get_default_client_secret();
 
-    let client_id = match custom_id
-        .or_else(|| std::env::var("UCLOUD_CLIENT_ID").ok())
-        .or_else(|| std::env::var("GOOGLE_CLIENT_ID").ok())
-        .or(saved_id)
-    {
-        Some(id) if !id.trim().is_empty() => id.trim().to_string(),
-        _ => {
-            if !DEFAULT_CLIENT_ID.is_empty() {
-                DEFAULT_CLIENT_ID.to_string()
-            } else {
-                use std::io::Write;
-                println!("Hint: Set UCLOUD_CLIENT_ID and UCLOUD_CLIENT_SECRET environment variables");
-                println!("      or pass --client-id <ID> --client-secret <SECRET>.");
-                print!("Enter Google OAuth Client ID: ");
-                std::io::stdout().flush().ok();
-                let mut input = String::new();
-                std::io::stdin().read_line(&mut input)?;
-                let trimmed = input.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err(Box::new(VfsError::PermissionDenied(
-                        "No Google Client ID provided. Pass --client-id <ID> or set UCLOUD_CLIENT_ID.".to_string(),
-                    )));
-                }
-                trimmed
-            }
-        }
+    let client_id = if let Some(id) = custom_id {
+        normalize_credential_id(&id)
+    } else if let Ok(id) = std::env::var("UCLOUD_CLIENT_ID") {
+        normalize_credential_id(&id)
+    } else if let Ok(id) = std::env::var("GOOGLE_CLIENT_ID") {
+        normalize_credential_id(&id)
+    } else if let Some((ref sid, _)) = saved && sid != &def_id {
+        sid.clone()
+    } else {
+        use std::io::Write;
+        print!("Enter Google OAuth Client ID: ");
+        std::io::stdout().flush().ok();
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+        normalize_credential_id(&input)
     };
 
-    let client_secret = match custom_secret
-        .or_else(|| std::env::var("UCLOUD_CLIENT_SECRET").ok())
-        .or_else(|| std::env::var("GOOGLE_CLIENT_SECRET").ok())
-        .or(saved_secret)
-    {
-        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => {
-            if !DEFAULT_CLIENT_SECRET.is_empty() {
-                DEFAULT_CLIENT_SECRET.to_string()
-            } else {
-                use std::io::Write;
-                println!("Hint: Set UCLOUD_CLIENT_ID and UCLOUD_CLIENT_SECRET environment variables");
-                println!("      or pass --client-id <ID> --client-secret <SECRET>.");
-                print!("Enter Google OAuth Client Secret: ");
-                std::io::stdout().flush().ok();
-                let mut input = String::new();
-                std::io::stdin().read_line(&mut input)?;
-                let trimmed = input.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err(Box::new(VfsError::PermissionDenied(
-                        "No Google Client Secret provided. Pass --client-secret <SECRET> or set UCLOUD_CLIENT_SECRET.".to_string(),
-                    )));
-                }
-                trimmed
-            }
-        }
+    let client_secret = if let Some(sec) = custom_secret {
+        normalize_credential_secret(&sec)
+    } else if let Ok(sec) = std::env::var("UCLOUD_CLIENT_SECRET") {
+        normalize_credential_secret(&sec)
+    } else if let Ok(sec) = std::env::var("GOOGLE_CLIENT_SECRET") {
+        normalize_credential_secret(&sec)
+    } else if let Some((_, ref ssec)) = saved && ssec != &def_sec {
+        ssec.clone()
+    } else {
+        use std::io::Write;
+        print!("Enter Google OAuth Client Secret: ");
+        std::io::stdout().flush().ok();
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+        normalize_credential_secret(&input)
     };
 
-    if client_id != DEFAULT_CLIENT_ID || client_secret != DEFAULT_CLIENT_SECRET {
+    if client_id.is_empty() || client_secret.is_empty() {
+        return Err(Box::new(VfsError::PermissionDenied(
+            "Client ID and Client Secret cannot be empty.".to_string(),
+        )));
+    }
+
+    if client_id != def_id || client_secret != def_sec {
         if let Err(e) = save_saved_client_credentials(&client_id, &client_secret) {
             warn!("Failed to persist client credentials to {CLIENT_CREDENTIALS_FILE}: {e}");
         } else {
-            println!("  [Persisted] Client ID and Secret saved to {CLIENT_CREDENTIALS_FILE} as primary.");
+            println!("  [Persisted] Custom Client ID and Secret saved to {CLIENT_CREDENTIALS_FILE} as primary.");
         }
+    } else if let Ok(file_content) = std::fs::read_to_string(CLIENT_CREDENTIALS_FILE)
+        && file_content.contains("UCLOUD_CLIENT_ID")
+    {
+        let _ = clear_saved_client_credentials();
     }
 
     // Bind loopback on 127.0.0.1:8080 (fallback to 127.0.0.1:0)
@@ -565,56 +599,47 @@ async fn cmd_set_credentials(
         "================================================================================\n"
     );
 
+    let def_id = get_default_client_id();
+    let def_sec = get_default_client_secret();
+
     if reset_to_default {
         clear_saved_client_credentials()?;
         let mut creds = load_vault_credentials().await.unwrap_or_default();
         if !creds.is_empty() {
             for c in &mut creds {
-                c.client_id = Some(DEFAULT_CLIENT_ID.to_string());
-                c.client_secret = Some(DEFAULT_CLIENT_SECRET.to_string());
+                c.client_id = Some(def_id.clone());
+                c.client_secret = Some(def_sec.clone());
             }
             save_vault_credentials(&creds).await?;
         }
         println!("Primary credentials reset to built-in project defaults.");
-        println!("  Default Client ID: {}", DEFAULT_CLIENT_ID);
+        println!("  Default Client ID: {}", def_id);
         println!("  Default Client Secret: [CONFIGURED]");
         println!("================================================================================\n");
         return Ok(());
     }
 
     let client_id = match custom_id {
-        Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+        Some(id) if !id.trim().is_empty() => normalize_credential_id(&id),
         _ => {
             use std::io::Write;
             print!("Enter your personal Google OAuth Client ID: ");
             std::io::stdout().flush().ok();
             let mut input = String::new();
             std::io::stdin().read_line(&mut input)?;
-            let trimmed = input.trim().to_string();
-            if trimmed.is_empty() {
-                return Err(Box::new(VfsError::PermissionDenied(
-                    "Client ID cannot be empty. Pass --client-id <ID> or enter interactively.".to_string(),
-                )));
-            }
-            trimmed
+            normalize_credential_id(&input)
         }
     };
 
     let client_secret = match custom_secret {
-        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(s) if !s.trim().is_empty() => normalize_credential_secret(&s),
         _ => {
             use std::io::Write;
             print!("Enter your personal Google OAuth Client Secret: ");
             std::io::stdout().flush().ok();
             let mut input = String::new();
             std::io::stdin().read_line(&mut input)?;
-            let trimmed = input.trim().to_string();
-            if trimmed.is_empty() {
-                return Err(Box::new(VfsError::PermissionDenied(
-                    "Client Secret cannot be empty. Pass --client-secret <SECRET> or enter interactively.".to_string(),
-                )));
-            }
-            trimmed
+            normalize_credential_secret(&input)
         }
     };
 
@@ -652,7 +677,7 @@ async fn cmd_prune_accounts(keep_email: &str) -> Result<(), Box<dyn std::error::
 
     for c in &mut creds {
         let (cid, csec) = resolve_client_credentials(c)
-            .unwrap_or_else(|_| (DEFAULT_CLIENT_ID.to_string(), DEFAULT_CLIENT_SECRET.to_string()));
+            .unwrap_or_else(|_| (get_default_client_id(), get_default_client_secret()));
         c.client_id = Some(cid);
         c.client_secret = Some(csec);
     }
