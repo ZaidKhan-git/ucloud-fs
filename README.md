@@ -81,8 +81,6 @@ Open Windows Explorer to browse `X:` as a standard local drive!
 
 ---
 
-## For devlopers looking for contributing: Mail me at mohdzaidk25@gmail.com to get direct access to DEVELOPERS CREDENTIALS. 
-
 ## Using Your Personal Google OAuth Credentials  [Recommended]
 
 > [!IMPORTANT]
@@ -91,6 +89,7 @@ Open Windows Explorer to browse `X:` as a standard local drive!
 >
 > Setting up your own free Google Cloud Console project takes less than 2 minutes and grants you **100% independence** from third party client handling sensitive data, allowing you to link any of your personal or work accounts without restrictions.
 
+### For developers looking for contributing: Mail me at mohdzaidk25@gmail.com to get direct access to DEVELOPERS CREDENTIALS. 
 
 ### Step-by-Step Setup Guide
 
