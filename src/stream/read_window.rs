@@ -9,8 +9,9 @@ use tokio::sync::broadcast;
 use tracing::debug;
 
 use crate::error::VfsError;
-use crate::network::client::GoogleDriveClient;
+use crate::network::provider::ProviderClient;
 use crate::routing::chunker::UploadedChunk;
+use crate::security::session::SessionController;
 use crate::stream::backpressure::{MemoryBackpressureValve, MemoryReservation};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -23,29 +24,46 @@ pub trait ByteSource: Send + Sync {
 
 /// Byte source reading from a single Google Drive file via HTTP/2 Range GETs.
 pub struct SingleAccountByteSource {
-    client: Arc<GoogleDriveClient>,
+    client: ProviderClient,
     account_id: String,
     access_token: String,
     file_id: String,
     size: u64,
+    session: Option<Arc<SessionController>>,
 }
 
 impl SingleAccountByteSource {
     #[must_use]
     pub fn new(
-        client: Arc<GoogleDriveClient>,
+        client: impl Into<ProviderClient>,
         account_id: String,
         access_token: String,
         file_id: String,
         size: u64,
     ) -> Self {
         Self {
-            client,
+            client: client.into(),
             account_id,
             access_token,
             file_id,
             size,
+            session: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_session(mut self, session: Arc<SessionController>) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    async fn resolve_token(&self) -> Result<String, VfsError> {
+        if let Some(session) = &self.session
+            && let Some(mgr) = session.get_account_sync(&self.account_id)
+        {
+            return mgr.get_valid_access_token().await;
+        }
+        Ok(self.access_token.clone())
     }
 }
 
@@ -56,11 +74,12 @@ impl ByteSource for SingleAccountByteSource {
 
     fn fetch_range<'a>(&'a self, start: u64, end: u64) -> BoxFuture<'a, Result<Bytes, VfsError>> {
         Box::pin(async move {
+            let token = self.resolve_token().await?;
             let resp = self
                 .client
                 .download_stream(
                     &self.account_id,
-                    &self.access_token,
+                    &token,
                     &self.file_id,
                     Some((start, end)),
                 )
@@ -75,26 +94,46 @@ impl ByteSource for SingleAccountByteSource {
 
 /// Byte source reading across multi-account striped chunks.
 pub struct StripedManifestByteSource {
-    client: Arc<GoogleDriveClient>,
+    client: ProviderClient,
     account_tokens: HashMap<String, String>,
     chunks: Vec<UploadedChunk>,
     size: u64,
+    session: Option<Arc<SessionController>>,
 }
 
 impl StripedManifestByteSource {
     #[must_use]
     pub fn new(
-        client: Arc<GoogleDriveClient>,
+        client: impl Into<ProviderClient>,
         account_tokens: HashMap<String, String>,
         chunks: Vec<UploadedChunk>,
         size: u64,
     ) -> Self {
         Self {
-            client,
+            client: client.into(),
             account_tokens,
             chunks,
             size,
+            session: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_session(mut self, session: Arc<SessionController>) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    async fn resolve_token(&self, account_id: &str) -> Result<String, VfsError> {
+        if let Some(session) = &self.session
+            && let Some(mgr) = session.get_account_sync(account_id)
+        {
+            return mgr.get_valid_access_token().await;
+        }
+        self.account_tokens
+            .get(account_id)
+            .cloned()
+            .ok_or_else(|| VfsError::PermissionDenied(format!("Missing token for account '{account_id}'")))
     }
 }
 
@@ -122,15 +161,13 @@ impl ByteSource for StripedManifestByteSource {
                     let rel_start = overlap_start - chunk_start;
                     let rel_end = overlap_end - chunk_start;
 
-                    let token = self.account_tokens.get(&chunk.account_id).ok_or_else(|| {
-                        VfsError::PermissionDenied(format!("Missing token for account '{}'", chunk.account_id))
-                    })?;
+                    let token = self.resolve_token(&chunk.account_id).await?;
 
                     let resp = self
                         .client
                         .download_stream(
                             &chunk.account_id,
-                            token,
+                            &token,
                             &chunk.google_file_id,
                             Some((rel_start, rel_end)),
                         )

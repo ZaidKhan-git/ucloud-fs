@@ -73,6 +73,7 @@ async fn harness(accounts: &[(&str, u64, u64)], chunk_put_status: u16) -> Harnes
     );
     let routing_table = Arc::new(InMemoryRoutingTable::new());
     let placement = Arc::new(PlacementEngine::new());
+    placement.set_striping_enabled(true);
     for (id, limit, used) in accounts {
         placement.register_account(id, *limit, *used);
     }
@@ -89,7 +90,7 @@ async fn harness(accounts: &[(&str, u64, u64)], chunk_put_status: u16) -> Harnes
         routing_table: Arc::clone(&routing_table),
         placement_engine: Arc::clone(&placement),
         session,
-        client,
+        client: client.into(),
         sync_engine,
         notifier: notifier as Arc<dyn ShellNotifier>,
         prompter: Arc::new(AutoAcceptPrompter) as Arc<dyn ChunkPrompter>,
@@ -135,15 +136,14 @@ async fn delete_requests_for(h: &Harness, file_id: &str) -> usize {
         .count()
 }
 
-fn write_all(driver: &UcloudFsDriver, fh: u64, data: &[u8]) {
+fn write_all(driver: &UcloudFsDriver, fh: u64, data: &[u8]) -> Result<(), ucloud_fs::error::VfsError> {
     let mut offset = 0usize;
     while offset < data.len() {
         let end = (offset + 256 * 1024).min(data.len());
-        let n = driver
-            .write(fh, offset as u64, &data[offset..end])
-            .expect("write");
+        let n = driver.write(fh, offset as u64, &data[offset..end])?;
         offset += n;
     }
+    Ok(())
 }
 
 /// A striped overwrite whose upload fails must leave the original file routed and undeleted.
@@ -155,8 +155,9 @@ async fn failed_striped_overwrite_keeps_original_file() {
     let size = 30 * MB;
     let fh = h.driver.create("/movie.bin").expect("create");
     h.driver.set_file_size(fh, size).expect("set_file_size");
-    write_all(&h.driver, fh, &vec![7u8; size as usize]);
-    let result = h.driver.cleanup(fh);
+    let result = write_all(&h.driver, fh, &vec![7u8; size as usize])
+        .and_then(|()| h.driver.cleanup(fh));
+    let _ = h.driver.close(fh);
     assert!(result.is_err(), "striped upload must fail when chunk PUTs return 500");
     let ino = h
         .routing_table
@@ -189,7 +190,7 @@ async fn successful_overwrite_replaces_entry_and_deletes_old_cloud_copy() {
     let data = vec![42u8; 2000];
     let fh = h.driver.create("/report.txt").expect("create");
     h.driver.set_file_size(fh, 2000).expect("set_file_size");
-    write_all(&h.driver, fh, &data);
+    write_all(&h.driver, fh, &data).expect("write");
     h.driver.cleanup(fh).expect("cleanup commit");
     let ino = h
         .routing_table

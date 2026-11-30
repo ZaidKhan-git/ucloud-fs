@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -9,8 +9,9 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::error::VfsError;
-use crate::network::client::{GoogleDriveClient, GoogleFileInput};
-use crate::routing::chunker::{FileManifest, OversizedFileChunker};
+use crate::network::client::GoogleFileInput;
+use crate::network::provider::ProviderClient;
+use crate::routing::chunker::{FileManifest, OversizedFileChunker, StreamingStripedUpload};
 use crate::routing::inode::{NewFileParams, StorageLocation, VirtualInode};
 use crate::routing::placement::{
     PlacementDecision, PlacementEngine, SingleReservationGuard, StripedPlacementPlan,
@@ -78,6 +79,7 @@ struct WritePendingState {
     single_guard: Option<SingleReservationGuard>,
     striped_guard: Option<StripedReservationGuard>,
     striped_plan: Option<StripedPlacementPlan>,
+    striped_uploader: Option<StreamingStripedUpload>,
     uploaded_bytes: Vec<u8>,
     delete_on_close: bool,
     preferred_account: Option<String>,
@@ -93,11 +95,20 @@ pub const READAHEAD_BLOCKS: u64 = 16;
 /// Maximum concurrent HTTP/2 prefetch streams per cached source.
 pub const MAX_CONCURRENT_PREFETCH: usize = 4;
 
-/// Shared Inode Page Cache dividing files into 512 KB blocks with LRU eviction and single-flight Notify coordination.
+struct CachedBlockEntry {
+    seq: u64,
+    bytes: Bytes,
+}
+
+/// Shared Inode Page Cache dividing files into 512 KB blocks with LRU eviction,
+/// `MemoryBackpressureValve` ceiling awareness, and single-flight Notify coordination.
 pub struct SharedBlockCache {
-    blocks: DashMap<(u64, u64), (Instant, Bytes)>,
+    blocks: DashMap<(u64, u64), CachedBlockEntry>,
     in_flight: DashMap<(u64, u64), Arc<Notify>>,
     max_blocks: usize,
+    access_seq: AtomicU64,
+    cached_bytes: AtomicUsize,
+    valve: Option<Arc<MemoryBackpressureValve>>,
 }
 
 impl Default for SharedBlockCache {
@@ -113,15 +124,34 @@ impl SharedBlockCache {
             blocks: DashMap::new(),
             in_flight: DashMap::new(),
             max_blocks: max_blocks.max(1),
+            access_seq: AtomicU64::new(1),
+            cached_bytes: AtomicUsize::new(0),
+            valve: None,
         }
     }
 
-    /// Retrieves a block from cache if present, updating its LRU access timestamp.
+    #[must_use]
+    pub fn with_valve(max_blocks: usize, valve: Arc<MemoryBackpressureValve>) -> Self {
+        Self {
+            blocks: DashMap::new(),
+            in_flight: DashMap::new(),
+            max_blocks: max_blocks.max(1),
+            access_seq: AtomicU64::new(1),
+            cached_bytes: AtomicUsize::new(0),
+            valve: Some(valve),
+        }
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.access_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Retrieves a block from cache if present, updating its LRU access sequence.
     #[must_use]
     pub fn get(&self, ino: u64, block_index: u64) -> Option<Bytes> {
         if let Some(mut entry) = self.blocks.get_mut(&(ino, block_index)) {
-            entry.0 = Instant::now();
-            Some(entry.1.clone())
+            entry.seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
+            Some(entry.bytes.clone())
         } else {
             None
         }
@@ -164,32 +194,85 @@ impl SharedBlockCache {
         self.in_flight.remove(&(ino, block_index));
     }
 
-    /// Inserts a block into cache with LRU eviction when reaching capacity.
+    fn evict_oldest(&self) -> bool {
+        let oldest_key = self
+            .blocks
+            .iter()
+            .min_by_key(|entry| entry.value().seq)
+            .map(|entry| *entry.key());
+        if let Some((_, removed)) = oldest_key.and_then(|key| self.blocks.remove(&key)) {
+            self.cached_bytes
+                .fetch_sub(removed.bytes.len(), Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn exceeds_valve_ceiling(&self, extra_bytes: usize) -> bool {
+        let Some(valve) = &self.valve else {
+            return false;
+        };
+        valve
+            .current_usage()
+            .saturating_add(self.cached_bytes.load(Ordering::Relaxed))
+            .saturating_add(extra_bytes)
+            > valve.ceiling()
+    }
+
+    /// Inserts a block into cache with LRU eviction and optional `MemoryBackpressureValve` ceiling check.
     pub fn insert(&self, ino: u64, block_index: u64, bytes: Bytes) {
-        if self.blocks.contains_key(&(ino, block_index)) {
-            self.blocks.insert((ino, block_index), (Instant::now(), bytes));
-            return;
+        let seq = self.next_seq();
+        if let Some((_, removed)) = self.blocks.remove(&(ino, block_index)) {
+            self.cached_bytes
+                .fetch_sub(removed.bytes.len(), Ordering::Relaxed);
         }
 
         if self.blocks.len() >= self.max_blocks {
-            let oldest_key = self
-                .blocks
-                .iter()
-                .min_by_key(|entry| entry.value().0)
-                .map(|entry| *entry.key());
-
-            if let Some(key) = oldest_key {
-                self.blocks.remove(&key);
-            }
+            self.evict_oldest();
         }
 
-        self.blocks.insert((ino, block_index), (Instant::now(), bytes));
+        let needed = bytes.len();
+        while self.exceeds_valve_ceiling(needed) && self.evict_oldest() {}
+        if self.exceeds_valve_ceiling(needed) {
+            // Global RAM ceiling is saturated by higher-priority active streams; skip caching.
+            return;
+        }
+
+        self.cached_bytes.fetch_add(needed, Ordering::Relaxed);
+        if let Some(prev) = self.blocks.insert(
+            (ino, block_index),
+            CachedBlockEntry { seq, bytes },
+        ) {
+            self.cached_bytes
+                .fetch_sub(prev.bytes.len(), Ordering::Relaxed);
+        }
+    }
+
+    /// Total cached bytes currently held in the page cache.
+    #[must_use]
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Evicts all cached blocks belonging to `ino` (called on file overwrite/delete).
+    pub fn invalidate_inode(&self, ino: u64) {
+        self.blocks.retain(|(entry_ino, _), entry| {
+            if *entry_ino == ino {
+                self.cached_bytes
+                    .fetch_sub(entry.bytes.len(), Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Clears all cached blocks and in-flight tracking.
     pub fn clear(&self) {
         self.blocks.clear();
         self.in_flight.clear();
+        self.cached_bytes.store(0, Ordering::Relaxed);
     }
 
     /// Number of cached blocks currently stored.
@@ -228,7 +311,7 @@ impl CachedByteSource {
         hot_header_cache: Arc<DashMap<u64, HotHeaderCacheEntry>>,
         rt_handle: tokio::runtime::Handle,
     ) -> Self {
-        let source = Self {
+        Self {
             ino,
             file_size,
             inner,
@@ -237,11 +320,7 @@ impl CachedByteSource {
             rt_handle,
             active_cursor: Arc::new(AtomicU64::new(0)),
             prefetch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PREFETCH)),
-        };
-        // Proactively prime block 0 and read-ahead ahead of first read
-        source.prefetch_block(0);
-        source.trigger_paced_readahead(0);
-        source
+        }
     }
 
     /// Clones Arc references to produce an owned source instance for moving into detached tokio::spawn tasks.
@@ -426,18 +505,16 @@ impl CachedByteSource {
             self.trigger_paced_readahead(end_block);
         }
 
-        // Fetch required block(s) sequentially and genuinely without timeout zeroes
+        // Fetch required block(s) concurrently across HTTP/2 streams
         let mut assembled = Vec::with_capacity(req_len);
-        let mut cur_block = start_block;
-
-        while cur_block <= end_block {
-            let block_bytes = self.get_or_fetch_block(cur_block).await?;
-            let b_start = cur_block * SHARED_BLOCK_SIZE;
-            let b_end = ((cur_block + 1) * SHARED_BLOCK_SIZE).min(file_size).saturating_sub(1);
-
+        if start_block == end_block {
+            let block_bytes = self.get_or_fetch_block(start_block).await?;
+            let b_start = start_block * SHARED_BLOCK_SIZE;
+            let b_end = ((start_block + 1) * SHARED_BLOCK_SIZE)
+                .min(file_size)
+                .saturating_sub(1);
             let overlap_start = offset.max(b_start);
             let overlap_end = inclusive_end.min(b_end);
-
             if overlap_start <= overlap_end {
                 let rel_start = (overlap_start - b_start) as usize;
                 let rel_end = (overlap_end - b_start + 1) as usize;
@@ -446,7 +523,48 @@ impl CachedByteSource {
                     assembled.extend_from_slice(&block_bytes[rel_start..slice_end]);
                 }
             }
-            cur_block += 1;
+        } else {
+            let mut set = tokio::task::JoinSet::new();
+            for b in start_block..=end_block {
+                let src = self.clone_source();
+                set.spawn(async move {
+                    let bytes = src.get_or_fetch_block(b).await?;
+                    Ok::<(u64, Bytes), VfsError>((b, bytes))
+                });
+            }
+            let count = (end_block - start_block + 1) as usize;
+            let mut fetched_blocks = vec![None; count];
+            while let Some(joined) = set.join_next().await {
+                let (b, bytes) = joined.map_err(|e| {
+                    VfsError::InternalFault(format!("Block fetch task panicked: {e}"))
+                })??;
+                fetched_blocks[(b - start_block) as usize] = Some(bytes);
+            }
+            for (idx, maybe_bytes) in fetched_blocks.into_iter().enumerate() {
+                let cur_block = start_block + idx as u64;
+                let block_bytes = maybe_bytes.ok_or_else(|| {
+                    VfsError::InternalFault(format!("Missing block {cur_block}"))
+                })?;
+                let b_start = cur_block * SHARED_BLOCK_SIZE;
+                let b_end = ((cur_block + 1) * SHARED_BLOCK_SIZE)
+                    .min(file_size)
+                    .saturating_sub(1);
+                let overlap_start = offset.max(b_start);
+                let overlap_end = inclusive_end.min(b_end);
+                if overlap_start <= overlap_end {
+                    let rel_start = (overlap_start - b_start) as usize;
+                    let rel_end = (overlap_end - b_start + 1) as usize;
+                    if rel_start < block_bytes.len() {
+                        let slice_end = rel_end.min(block_bytes.len());
+                        assembled.extend_from_slice(&block_bytes[rel_start..slice_end]);
+                    }
+                }
+            }
+        }
+
+        if self.hot_header_cache.len() > 64 {
+            self.hot_header_cache
+                .retain(|_, e| e.timestamp.elapsed() < Duration::from_secs(30));
         }
 
         // Populate Hot Header Cache for head (if reading from offset 0)
@@ -523,7 +641,7 @@ pub struct DriverDependencies {
     pub routing_table: Arc<InMemoryRoutingTable>,
     pub placement_engine: Arc<PlacementEngine>,
     pub session: Arc<SessionController>,
-    pub client: Arc<GoogleDriveClient>,
+    pub client: ProviderClient,
     pub sync_engine: Arc<DeltaSyncEngine>,
     pub notifier: Arc<dyn ShellNotifier>,
     pub prompter: Arc<dyn ChunkPrompter>,
@@ -542,12 +660,14 @@ struct DetachedOverwrite {
     google_file_id: String,
 }
 
+pub type EventSink = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Unified sandboxed VFS Driver bridging OS filesystem IRPs into the core ucloud-fs engine.
 pub struct UcloudFsDriver {
     routing_table: Arc<InMemoryRoutingTable>,
     placement_engine: Arc<PlacementEngine>,
     session: Arc<SessionController>,
-    client: Arc<GoogleDriveClient>,
+    client: ProviderClient,
     sync_engine: Arc<DeltaSyncEngine>,
     notifier: Arc<dyn ShellNotifier>,
     prompter: Arc<dyn ChunkPrompter>,
@@ -559,14 +679,22 @@ pub struct UcloudFsDriver {
     mock_files: DashMap<String, Bytes>,
     pub hot_header_cache: Arc<DashMap<u64, HotHeaderCacheEntry>>,
     pub shared_block_cache: Arc<SharedBlockCache>,
+    manifest_cache: DashMap<u64, FileManifest>,
     volume_label: RwLock<String>,
     is_mounted: AtomicBool,
+    event_sink: RwLock<Option<EventSink>>,
+    recent_access_events: DashMap<u64, std::time::Instant>,
+    last_access_prune: std::sync::Mutex<std::time::Instant>,
 }
 
 impl UcloudFsDriver {
     /// Creates a new `UcloudFsDriver`.
     #[must_use]
     pub fn new(deps: DriverDependencies) -> Self {
+        let shared_block_cache = Arc::new(SharedBlockCache::with_valve(
+            MAX_SHARED_BLOCKS,
+            Arc::clone(&deps.valve),
+        ));
         Self {
             routing_table: deps.routing_table,
             placement_engine: deps.placement_engine,
@@ -582,12 +710,77 @@ impl UcloudFsDriver {
             account_tokens: DashMap::new(),
             mock_files: DashMap::new(),
             hot_header_cache: Arc::new(DashMap::new()),
-            shared_block_cache: Arc::new(SharedBlockCache::default()),
+            shared_block_cache,
+            manifest_cache: DashMap::new(),
             volume_label: RwLock::new(
                 deps.volume_label.unwrap_or_else(|| "ucloud".to_string()),
             ),
             is_mounted: AtomicBool::new(true),
+            event_sink: RwLock::new(None),
+            recent_access_events: DashMap::new(),
+            last_access_prune: std::sync::Mutex::new(std::time::Instant::now()),
         }
+    }
+
+    /// Registers an optional activity event sink for UI telemetry.
+    pub fn set_event_sink(&self, sink: EventSink) {
+        if let Ok(mut guard) = self.event_sink.write() {
+            *guard = Some(sink);
+        }
+    }
+
+    fn emit_event(&self, msg: impl Into<String>) {
+        if !self.is_mounted.load(Ordering::Relaxed) {
+            return;
+        }
+        let sink = self
+            .event_sink
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(cb) = sink {
+            cb(msg.into());
+        }
+    }
+
+    fn emit_access_event(&self, ino: u64, path: &str) {
+        let now = std::time::Instant::now();
+        let cooldown = Duration::from_secs(15);
+        let should_emit = {
+            match self.recent_access_events.entry(ino) {
+                dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                    if now.duration_since(*occ.get()) >= cooldown {
+                        occ.insert(now);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                dashmap::mapref::entry::Entry::Vacant(vac) => {
+                    vac.insert(now);
+                    true
+                }
+            }
+        };
+        if self.recent_access_events.len() > 256
+            && let Ok(mut last) = self.last_access_prune.try_lock()
+            && now.duration_since(*last) >= cooldown
+        {
+            *last = now;
+            self.recent_access_events
+                .retain(|_, ts| now.duration_since(*ts) < cooldown);
+        }
+        if should_emit {
+            self.emit_event(format!("Accessed {path}"));
+        }
+    }
+
+    /// Returns combined RAM usage across the resident block cache and active backpressure reservations.
+    #[must_use]
+    pub fn cached_ram_bytes(&self) -> usize {
+        self.shared_block_cache
+            .cached_bytes()
+            .saturating_add(self.valve.current_usage())
     }
 
     /// Sets a new volume label dynamically (e.g. from Windows Explorer rename).
@@ -617,6 +810,149 @@ impl UcloudFsDriver {
     /// Registers an OAuth token for a linked Google account.
     pub fn set_account_token(&self, account_id: &str, token: &str) {
         self.account_tokens.insert(account_id.to_string(), token.to_string());
+    }
+
+    /// Removes a linked account's cached OAuth token.
+    pub fn remove_account_token(&self, account_id: &str) {
+        self.account_tokens.remove(account_id);
+        self.session.remove_account(account_id);
+    }
+
+    /// Resolves a fresh access token via `SessionController` (auto-refreshing near expiry),
+    /// falling back to the static `account_tokens` map for headless/test harnesses.
+    async fn resolve_account_token_async(&self, account_id: &str) -> Result<String, VfsError> {
+        if let Some(mgr) = self.session.get_account_sync(account_id) {
+            return mgr.get_valid_access_token().await;
+        }
+        self.account_tokens
+            .get(account_id)
+            .map(|t| t.clone())
+            .ok_or_else(|| {
+                VfsError::PermissionDenied(format!("Missing OAuth token for account '{account_id}'"))
+            })
+    }
+
+    fn all_token_fallbacks(&self) -> HashMap<String, String> {
+        self.account_tokens
+            .iter()
+            .map(|item| (item.key().clone(), item.value().clone()))
+            .collect()
+    }
+
+    /// Purges all ephemeral driver caches and tokens (used by session lock/expiry hooks).
+    pub fn purge_all_caches(&self) {
+        self.open_handles.clear();
+        self.shared_block_cache.clear();
+        self.hot_header_cache.clear();
+        self.manifest_cache.clear();
+        self.account_tokens.clear();
+        self.recent_access_events.clear();
+    }
+
+    /// Reconstructs `StripedManifest` virtual files from hydrated `*.ucloud_manifest.json` entries.
+    pub async fn hydrate_striped_manifests(&self) -> Result<usize, VfsError> {
+        let count_hint = self.routing_table.count();
+        let mut manifests_to_reconstruct = Vec::new();
+        // Walk from root recursively using readdir_entries
+        let mut stack = vec![InMemoryRoutingTable::ROOT_INO];
+        while let Some(dir_ino) = stack.pop() {
+            if let Ok(entries) = self.routing_table.readdir_entries(dir_ino) {
+                for (ino, name, is_dir, _) in entries {
+                    if is_dir {
+                        stack.push(ino);
+                    } else if name.ends_with(".ucloud_manifest.json") {
+                        manifests_to_reconstruct.push((dir_ino, ino, name));
+                    }
+                }
+            }
+        }
+
+        if manifests_to_reconstruct.is_empty() {
+            let _ = count_hint;
+            return Ok(0);
+        }
+
+        let mut reconstructed = 0usize;
+        for (parent_ino, manifest_ino, manifest_name) in manifests_to_reconstruct {
+            let Some(node) = self.routing_table.get_inode(manifest_ino) else {
+                continue;
+            };
+            let StorageLocation::SingleAccount {
+                account_id,
+                google_file_id,
+            } = &node.location
+            else {
+                continue;
+            };
+
+            let Ok(token) = self.resolve_account_token_async(account_id).await else {
+                continue;
+            };
+            let Ok(resp) = self
+                .client
+                .download_stream(account_id, &token, google_file_id, None)
+                .await
+            else {
+                continue;
+            };
+            let Ok(bytes) = resp.bytes().await else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<FileManifest>(&bytes) else {
+                continue;
+            };
+
+            let _ = self.routing_table.remove(parent_ino, &manifest_name);
+            let striped_location = StorageLocation::StripedManifest {
+                manifest_id: manifest.manifest_id.clone(),
+                manifest_account_id: account_id.clone(),
+                manifest_google_file_id: google_file_id.clone(),
+            };
+            if let Ok(unified_ino) = self.routing_table.insert_file(NewFileParams {
+                parent_ino,
+                name: &manifest.filename,
+                size: manifest.total_size,
+                mime_type: "application/octet-stream",
+                modified_time: node.modified_time,
+                created_time: node.created_time,
+                location: striped_location,
+                web_view_link: None,
+            }) {
+                for chunk in &manifest.chunks {
+                    self.routing_table.register_chunk_cloud_id(
+                        &chunk.account_id,
+                        &chunk.google_file_id,
+                        unified_ino,
+                    );
+                }
+                let warning_filename = format!(
+                    "{}.CANNOT_ACCESS_WITHOUT_DOWNLOADING.txt",
+                    manifest.filename
+                );
+                let warning_content = OversizedFileChunker::generate_warning_note_content(
+                    &manifest.filename,
+                    &manifest.chunks,
+                );
+                let warning_len = warning_content.len() as u64;
+                let _ = self.routing_table.insert_file(NewFileParams {
+                    parent_ino,
+                    name: &warning_filename,
+                    size: warning_len,
+                    mime_type: "text/plain",
+                    modified_time: node.modified_time,
+                    created_time: node.created_time,
+                    location: StorageLocation::VirtualWarningNote {
+                        parent_striped_file_name: manifest.filename.clone(),
+                        content: warning_content,
+                    },
+                    web_view_link: None,
+                });
+                self.manifest_cache.insert(unified_ino, manifest);
+                reconstructed += 1;
+            }
+        }
+
+        Ok(reconstructed)
     }
 
     /// Registers a mock file payload for testing mode.
@@ -905,6 +1241,25 @@ impl UcloudFsDriver {
                 return Ok(fh);
             }
 
+            if node.is_workspace_doc
+                && let StorageLocation::SingleAccount { google_file_id, .. } = &node.location
+            {
+                let shortcut = VirtualInode::workspace_url_shortcut_content(
+                    google_file_id,
+                    node.web_view_link.as_deref(),
+                );
+                let fh = self.allocate_fh();
+                let _ = self.sync_engine.register_open_handle(ino);
+                self.open_handles.insert(
+                    fh,
+                    HandleState::ReadVirtual {
+                        ino,
+                        bytes: Bytes::from(shortcut),
+                    },
+                );
+                return Ok(fh);
+            }
+
             // Construct ByteSource
             let byte_source: Arc<dyn ByteSource> = if let Some(mock) = self.mock_files.get(path) {
                 Arc::new(MockByteSource::new(mock.clone()))
@@ -915,52 +1270,77 @@ impl UcloudFsDriver {
                         google_file_id,
                     } => {
                         let token = self.account_tokens.get(account_id).map(|t| t.clone()).unwrap_or_default();
-                        Arc::new(SingleAccountByteSource::new(
-                            Arc::clone(&self.client),
-                            account_id.clone(),
-                            token,
-                            google_file_id.clone(),
-                            node.size,
-                        ))
+                        Arc::new(
+                            SingleAccountByteSource::new(
+                                self.client.clone(),
+                                account_id.clone(),
+                                token,
+                                google_file_id.clone(),
+                                node.size,
+                            )
+                            .with_session(Arc::clone(&self.session)),
+                        )
                     }
                     StorageLocation::StripedManifest {
                         manifest_account_id,
                         manifest_google_file_id,
                         ..
                     } => {
-                        let mut tokens = HashMap::new();
-                        for item in self.account_tokens.iter() {
-                            tokens.insert(item.key().clone(), item.value().clone());
-                        }
-
-                        let manifest_token = tokens.get(manifest_account_id).cloned().unwrap_or_default();
-                        let client = Arc::clone(&self.client);
-                        let m_acc = manifest_account_id.clone();
-                        let m_fid = manifest_google_file_id.clone();
-
-                        let download_fut = async move {
-                            if let Ok(resp) = client.download_stream(&m_acc, &manifest_token, &m_fid, None).await
-                                && let Ok(bytes) = resp.bytes().await
-                                && let Ok(manifest) = serde_json::from_slice::<FileManifest>(&bytes)
-                            {
-                                manifest.chunks
+                        let tokens = self.all_token_fallbacks();
+                        let chunks = if let Some(cached) = self.manifest_cache.get(&ino) {
+                            cached.chunks.clone()
+                        } else {
+                            let client = self.client.clone();
+                            let m_acc = manifest_account_id.clone();
+                            let m_fid = manifest_google_file_id.clone();
+                            let download_fut = async move {
+                                let token = self.resolve_account_token_async(&m_acc).await.ok()?;
+                                let resp = client.download_stream(&m_acc, &token, &m_fid, None).await.ok()?;
+                                let bytes = resp.bytes().await.ok()?;
+                                serde_json::from_slice::<FileManifest>(&bytes).ok()
+                            };
+                            let manifest_opt = if tokio::runtime::Handle::try_current().is_ok() {
+                                tokio::task::block_in_place(|| self.rt_handle.block_on(download_fut))
+                            } else {
+                                self.rt_handle.block_on(download_fut)
+                            };
+                            if let Some(manifest) = manifest_opt {
+                                let chunks = manifest.chunks.clone();
+                                self.manifest_cache.insert(ino, manifest);
+                                chunks
                             } else {
                                 Vec::new()
                             }
                         };
 
-                        let chunks = if tokio::runtime::Handle::try_current().is_ok() {
-                            tokio::task::block_in_place(|| self.rt_handle.block_on(download_fut))
-                        } else {
-                            self.rt_handle.block_on(download_fut)
-                        };
+                        let mut missing_accounts: Vec<String> = chunks
+                            .iter()
+                            .map(|c| &c.account_id)
+                            .filter(|acc| {
+                                !tokens.contains_key(acc.as_str())
+                                    && self.session.get_account_sync(acc).is_none()
+                            })
+                            .cloned()
+                            .collect();
+                        missing_accounts.sort();
+                        missing_accounts.dedup();
+                        if !missing_accounts.is_empty() {
+                            return Err(VfsError::PermissionDenied(format!(
+                                "Cannot open striped file '{}': missing or unlinked account(s): {}",
+                                node.name,
+                                missing_accounts.join(", ")
+                            )));
+                        }
 
-                        Arc::new(StripedManifestByteSource::new(
-                            Arc::clone(&self.client),
-                            tokens,
-                            chunks,
-                            node.size,
-                        ))
+                        Arc::new(
+                            StripedManifestByteSource::new(
+                                self.client.clone(),
+                                tokens,
+                                chunks,
+                                node.size,
+                            )
+                            .with_session(Arc::clone(&self.session)),
+                        )
                     }
                     StorageLocation::VirtualWarningNote { content, .. } => {
                         let fh = self.allocate_fh();
@@ -1041,7 +1421,13 @@ impl UcloudFsDriver {
                         (None, None)
                     }
                 } else {
-                    let pref = self.routing_table.get_preferred_account_for_folder(parent_ino);
+                    let pref = if self.placement_engine.routing_mode()
+                        != crate::routing::placement::RoutingMode::MostAvailable
+                    {
+                        None
+                    } else {
+                        self.routing_table.get_preferred_account_for_folder(parent_ino)
+                    };
                     (pref, None)
                 };
 
@@ -1056,6 +1442,7 @@ impl UcloudFsDriver {
                     single_guard: None,
                     striped_guard: None,
                     striped_plan: None,
+                    striped_uploader: None,
                     uploaded_bytes: Vec::new(),
                     delete_on_close: false,
                     preferred_account,
@@ -1078,10 +1465,23 @@ impl UcloudFsDriver {
             self.notifier.notify_created(path);
             let parent_path = self.routing_table.get_path_for_inode(parent_ino).unwrap_or_else(|| "/".to_string());
             self.notifier.notify_updated(&parent_path);
+            self.emit_event(format!("Created folder {path}"));
 
             debug!(fh, path, ino, "Created in-memory virtual directory handle (lazy cloud materialization)");
             Ok(fh)
         })
+    }
+
+    /// Ensures the hidden `.ucloud-fs` manifest directory exists at root for `account_id`.
+    async fn ensure_hidden_manifest_folder(&self, account_id: &str, token: &str) -> Option<String> {
+        let hidden_ino = self
+            .routing_table
+            .insert_or_merge_directory(InMemoryRoutingTable::ROOT_INO, ".ucloud-fs", None, None)
+            .ok()?;
+        self.ensure_remote_folder_chain(hidden_ino, account_id, token)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Ensures that virtual directory `target_ino` and all unmaterialized ancestors up to ROOT_INO
@@ -1089,7 +1489,7 @@ impl UcloudFsDriver {
     /// Returns the remote Google folder ID for `target_ino`, or `None` if `target_ino == ROOT_INO`.
     pub async fn ensure_remote_folder_chain_impl(
         routing_table: &InMemoryRoutingTable,
-        client: &GoogleDriveClient,
+        client: &ProviderClient,
         sync_engine: &DeltaSyncEngine,
         target_ino: u64,
         account_id: &str,
@@ -1177,6 +1577,90 @@ impl UcloudFsDriver {
         .await
     }
 
+    /// Transitions an existing read handle into an overwrite (`WritePending`) state
+    /// when Windows opens a file with `TRUNCATE_EXISTING` / `CREATE_ALWAYS`.
+    pub fn overwrite(&self, fh: u64, allocation_size: u64) -> Result<(), VfsError> {
+        let existing_ino = self.execute_vfs_op(None, || {
+            let state = self
+                .open_handles
+                .get(&fh)
+                .map(|g| g.value().clone())
+                .ok_or_else(|| VfsError::NotFound("Invalid file handle".to_string()))?;
+
+            match state {
+                HandleState::WritePending(_) => Ok(None),
+                HandleState::ReadShared { ino, .. } | HandleState::ReadVirtual { ino, .. } => {
+                    Ok(Some(ino))
+                }
+                HandleState::Directory { .. } => {
+                    Err(VfsError::InternalFault("Cannot overwrite directory handle".to_string()))
+                }
+            }
+        })?;
+
+        if let Some(ino) = existing_ino {
+            let node = self
+                .routing_table
+                .get_inode(ino)
+                .ok_or_else(|| VfsError::NotFound(format!("Inode {ino} not found")))?;
+            if node.is_workspace_doc {
+                return Err(VfsError::PermissionDenied(
+                    "Google Workspace shortcut files are read-only".to_string(),
+                ));
+            }
+            let path = self
+                .routing_table
+                .get_path_for_inode(ino)
+                .unwrap_or_else(|| format!("/{}", node.name));
+            let (preferred_account, overwriting_existing) = match &node.location {
+                StorageLocation::SingleAccount {
+                    account_id,
+                    google_file_id,
+                } => (
+                    Some(account_id.clone()),
+                    Some((ino, account_id.clone(), google_file_id.clone())),
+                ),
+                StorageLocation::StripedManifest {
+                    manifest_account_id,
+                    manifest_google_file_id,
+                    ..
+                } => (
+                    Some(manifest_account_id.clone()),
+                    Some((
+                        ino,
+                        manifest_account_id.clone(),
+                        manifest_google_file_id.clone(),
+                    )),
+                ),
+                _ => (None, None),
+            };
+            self.sync_engine.unregister_open_handle(ino);
+            self.open_handles.insert(
+                fh,
+                HandleState::WritePending(Arc::new(Mutex::new(WritePendingState {
+                    path,
+                    parent_ino: node.parent_ino,
+                    filename: node.name,
+                    allocation_size: 0,
+                    write_spool: None,
+                    single_guard: None,
+                    striped_guard: None,
+                    striped_plan: None,
+                    striped_uploader: None,
+                    uploaded_bytes: Vec::new(),
+                    delete_on_close: false,
+                    preferred_account,
+                    overwriting_existing,
+                }))),
+            );
+        }
+
+        if allocation_size > 0 {
+            self.set_file_size(fh, allocation_size)?;
+        }
+        Ok(())
+    }
+
     /// Sets the file size / allocation size. Intercepts allocation size to resolve placement target!
     pub fn set_file_size(&self, fh: u64, size: u64) -> Result<(), VfsError> {
         self.execute_vfs_async_op(None, || async move {
@@ -1190,7 +1674,11 @@ impl UcloudFsDriver {
                 let mut wp = wp_mutex.lock().await;
                 wp.allocation_size = size;
 
-                if wp.write_spool.is_none() && wp.striped_plan.is_none() && size > 0 {
+                if wp.write_spool.is_none()
+                    && wp.striped_plan.is_none()
+                    && wp.striped_uploader.is_none()
+                    && size > 0
+                {
                     let decision = self
                         .placement_engine
                         .resolve_placement_with_affinity(
@@ -1204,7 +1692,7 @@ impl UcloudFsDriver {
                     match decision {
                         PlacementDecision::SingleAccount(guard) => {
                             let account_id = guard.account_id.clone();
-                            let token = self.account_tokens.get(&account_id).map(|t| t.clone()).unwrap_or_default();
+                            let token = self.resolve_account_token_async(&account_id).await?;
                             let parent_remote = self.ensure_remote_folder_chain(wp.parent_ino, &account_id, &token).await?;
                             let metadata = GoogleFileInput {
                                 name: wp.filename.clone(),
@@ -1216,12 +1704,11 @@ impl UcloudFsDriver {
                             let session_uri = self
                                 .client
                                 .initiate_resumable_upload(&account_id, &token, &metadata)
-                                .await
-                                .unwrap_or_else(|_| format!("http://127.0.0.1:0/mock_session_{fh}"));
+                                .await?;
 
                             let mut spool = EphemeralWriteHandle::new(
                                 fh,
-                                Arc::clone(&self.client),
+                                self.client.clone(),
                                 account_id,
                                 session_uri,
                                 &self.valve,
@@ -1233,7 +1720,11 @@ impl UcloudFsDriver {
                         }
                         PlacementDecision::StripedManifest(guard) => {
                             wp.striped_plan = Some(guard.plan.clone());
-                            wp.striped_guard = Some(guard);
+                            wp.striped_uploader = Some(StreamingStripedUpload::new(
+                                wp.parent_ino,
+                                guard,
+                                &self.valve,
+                            )?);
                         }
                     }
                 }
@@ -1253,10 +1744,15 @@ impl UcloudFsDriver {
                 .ok_or_else(|| VfsError::NotFound("Invalid file handle".to_string()))?;
 
             match handle_state {
-                HandleState::ReadShared { ino: _, source } => {
+                HandleState::ReadShared { ino, source } => {
                     let bytes = source.fetch_range(offset, buffer.len()).await?;
                     let len = bytes.len().min(buffer.len());
                     buffer[..len].copy_from_slice(&bytes[..len]);
+                    if should_emit_read_access(offset, len, source.file_size)
+                        && let Some(path) = self.routing_table.get_path_for_inode(ino)
+                    {
+                        self.emit_access_event(ino, &path);
+                    }
                     Ok(len)
                 }
                 HandleState::ReadVirtual { ino: _, bytes } => {
@@ -1281,6 +1777,17 @@ impl UcloudFsDriver {
 
     /// Writes binary content to an open file handle.
     pub fn write(&self, fh: u64, offset: u64, buffer: &[u8]) -> Result<usize, VfsError> {
+        self.write_at_eof_or_offset(fh, offset, false, buffer)
+    }
+
+    /// Writes binary content to an open file handle, optionally appending to current EOF.
+    pub fn write_at_eof_or_offset(
+        &self,
+        fh: u64,
+        offset: u64,
+        write_to_end: bool,
+        buffer: &[u8],
+    ) -> Result<usize, VfsError> {
         self.execute_vfs_async_op(None, || async move {
             let handle_state = self
                 .open_handles
@@ -1290,10 +1797,32 @@ impl UcloudFsDriver {
 
             if let HandleState::WritePending(wp_mutex) = handle_state {
                 let mut wp = wp_mutex.lock().await;
-                if let Some(spool) = &mut wp.write_spool {
-                    spool.write(offset, buffer).await
+                let effective_offset = if write_to_end {
+                    if let Some(spool) = &wp.write_spool {
+                        spool.flushed_bytes() + spool.current_ram_usage() as u64
+                    } else if let Some(uploader) = &wp.striped_uploader {
+                        uploader.current_written_bytes()
+                    } else {
+                        wp.uploaded_bytes.len() as u64
+                    }
                 } else {
-                    let rel_offset = offset as usize;
+                    offset
+                };
+
+                if let Some(spool) = &mut wp.write_spool {
+                    spool.write(effective_offset, buffer).await
+                } else if let Some(mut uploader) = wp.striped_uploader.take() {
+                    let res = uploader
+                        .write(effective_offset, buffer, &self.client, |acc| async move {
+                            self.resolve_account_token_async(&acc).await
+                        })
+                        .await;
+                    if res.is_ok() {
+                        wp.striped_uploader = Some(uploader);
+                    }
+                    res
+                } else {
+                    let rel_offset = effective_offset as usize;
                     if rel_offset > wp.uploaded_bytes.len() {
                         wp.uploaded_bytes.resize(rel_offset, 0);
                         wp.uploaded_bytes.extend_from_slice(buffer);
@@ -1316,15 +1845,18 @@ impl UcloudFsDriver {
     pub fn read_directory(&self, path: &str) -> Result<Vec<DirEntry>, VfsError> {
         self.execute_vfs_op(Some(path), || {
             let ino = self.resolve_path(path)?;
-            let children = self.routing_table.readdir(ino)?;
+            let children = self.routing_table.readdir_entries(ino)?;
 
             let entries = children
                 .into_iter()
-                .map(|child| DirEntry {
-                    ino: child.ino,
-                    name: child.name,
-                    is_directory: child.is_directory,
-                    size: child.size,
+                .filter(|(_, name, is_directory, _)| {
+                    !(ino == InMemoryRoutingTable::ROOT_INO && *is_directory && name == ".ucloud-fs")
+                })
+                .map(|(ino, name, is_directory, size)| DirEntry {
+                    ino,
+                    name,
+                    is_directory,
+                    size,
                 })
                 .collect();
 
@@ -1332,9 +1864,19 @@ impl UcloudFsDriver {
         })
     }
 
-    /// Renames a virtual file or directory, propagating the rename to Google Drive.
+    /// Renames a virtual file or directory, awaiting Google Drive synchronization and rolling back on failure.
     pub fn rename(&self, old_path: &str, new_path: &str) -> Result<(), VfsError> {
-        self.execute_vfs_op(Some(old_path), || {
+        self.rename_with_replace(old_path, new_path, false)
+    }
+
+    /// Renames or moves a virtual file or directory, optionally replacing an existing target.
+    pub fn rename_with_replace(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        replace_if_exists: bool,
+    ) -> Result<(), VfsError> {
+        self.execute_vfs_async_op(Some(old_path), || async move {
             sandbox::validate_path(new_path)?;
 
             let (old_parent, old_name) = self.resolve_path_parent_and_name(old_path)?;
@@ -1350,9 +1892,41 @@ impl UcloudFsDriver {
                 .get_inode(target_ino)
                 .ok_or_else(|| VfsError::NotFound(format!("Inode {target_ino} not found for rename")))?;
 
+            let mut detached_target: Option<DetachedOverwrite> = None;
+            if let Some(existing_dest_ino) = self.routing_table.lookup(new_parent, &new_name)
+                && existing_dest_ino != target_ino
+            {
+                if !replace_if_exists {
+                    return Err(VfsError::InternalFault("Target already exists".to_string()));
+                }
+                if let Some(dest_node) = self.routing_table.get_inode(existing_dest_ino) {
+                    if dest_node.is_directory {
+                        return Err(VfsError::PermissionDenied(
+                            "Cannot replace a directory via rename".to_string(),
+                        ));
+                    }
+                    let over = match &dest_node.location {
+                        StorageLocation::SingleAccount {
+                            account_id,
+                            google_file_id,
+                        } => Some((existing_dest_ino, account_id.clone(), google_file_id.clone())),
+                        StorageLocation::StripedManifest {
+                            manifest_account_id,
+                            manifest_google_file_id,
+                            ..
+                        } => Some((
+                            existing_dest_ino,
+                            manifest_account_id.clone(),
+                            manifest_google_file_id.clone(),
+                        )),
+                        _ => None,
+                    };
+                    detached_target = self.detach_overwritten_file(new_parent, &new_name, over);
+                }
+            }
+
             let is_cross_parent = new_parent != old_parent;
 
-            // Collect cloud rename targets
             let mut cloud_renames = Vec::new();
             match &node.location {
                 StorageLocation::SingleAccount { account_id, google_file_id } => {
@@ -1364,17 +1938,83 @@ impl UcloudFsDriver {
                     cloud_renames.push((manifest_account_id.clone(), manifest_google_file_id.clone()));
                 }
                 StorageLocation::VirtualDirectory => {
-                    for acc_id in self.account_tokens.iter().map(|kv| kv.key().clone()) {
-                        if let Some(folder_id) = self.routing_table.get_remote_folder_id(target_ino, &acc_id) {
-                            self.sync_engine.record_local_upsert(&acc_id, &folder_id);
-                            cloud_renames.push((acc_id, folder_id));
-                        }
+                    for (acc_id, folder_id) in self.routing_table.get_all_remote_folder_ids(target_ino) {
+                        self.sync_engine.record_local_upsert(&acc_id, &folder_id);
+                        cloud_renames.push((acc_id, folder_id));
                     }
                 }
                 StorageLocation::VirtualWarningNote { .. } => {}
             }
 
-            self.routing_table.rename(old_parent, &old_name, new_parent, &new_name)?;
+            for (account_id, file_id) in &cloud_renames {
+                let token = match self.resolve_account_token_async(account_id).await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.finish_overwrite(detached_target, new_parent, false);
+                        return Err(e);
+                    }
+                };
+
+                let (remove_parent, add_parent) = if is_cross_parent {
+                    let add_p = if new_parent == InMemoryRoutingTable::ROOT_INO {
+                        Some("root".to_string())
+                    } else {
+                        match Self::ensure_remote_folder_chain_impl(
+                            &self.routing_table,
+                            &self.client,
+                            &self.sync_engine,
+                            new_parent,
+                            account_id,
+                            &token,
+                        )
+                        .await
+                        {
+                            Ok(Some(id)) => Some(id),
+                            Ok(None) => Some("root".to_string()),
+                            Err(e) => {
+                                self.finish_overwrite(detached_target, new_parent, false);
+                                return Err(e);
+                            }
+                        }
+                    };
+
+                    let rem_p = if old_parent == InMemoryRoutingTable::ROOT_INO {
+                        Some("root".to_string())
+                    } else {
+                        self.routing_table
+                            .get_remote_folder_id(old_parent, account_id)
+                            .or_else(|| Some("root".to_string()))
+                    };
+
+                    (rem_p, add_p)
+                } else {
+                    (None, None)
+                };
+
+                if let Err(e) = self
+                    .client
+                    .rename_file(
+                        account_id,
+                        &token,
+                        file_id,
+                        &new_name,
+                        remove_parent.as_deref(),
+                        add_parent.as_deref(),
+                    )
+                    .await
+                {
+                    warn!(account = %account_id, file_id = %file_id, new_name = %new_name, error = %e, "Google Drive rejected rename; rolling back local VFS");
+                    self.finish_overwrite(detached_target, new_parent, false);
+                    return Err(e);
+                }
+            }
+
+            if let Err(e) = self.routing_table.rename(old_parent, &old_name, new_parent, &new_name) {
+                self.finish_overwrite(detached_target, new_parent, false);
+                return Err(e);
+            }
+            self.finish_overwrite(detached_target, new_parent, true);
+
             self.notifier.notify_deleted(old_path);
             self.notifier.notify_created(new_path);
             let old_parent_path = self.routing_table.get_path_for_inode(old_parent).unwrap_or_else(|| "/".to_string());
@@ -1384,74 +2024,46 @@ impl UcloudFsDriver {
                 self.notifier.notify_updated(&new_parent_path);
             }
 
-            if !cloud_renames.is_empty() {
-                let client = Arc::clone(&self.client);
-                let routing_table = Arc::clone(&self.routing_table);
-                let sync_engine = Arc::clone(&self.sync_engine);
-                let tokens_map: HashMap<String, String> = self.account_tokens.iter().map(|kv| (kv.key().clone(), kv.value().clone())).collect();
-                let new_name_clone = new_name.clone();
-                self.rt_handle.spawn(async move {
-                    for (account_id, file_id) in cloud_renames {
-                        if let Some(token) = tokens_map.get(&account_id) {
-                            let (remove_parent, add_parent) = if is_cross_parent {
-                                // 1. Determine add_parent (target directory on this account)
-                                let add_p = if new_parent == InMemoryRoutingTable::ROOT_INO {
-                                    Some("root".to_string())
-                                } else {
-                                    match Self::ensure_remote_folder_chain_impl(
-                                        &routing_table,
-                                        &client,
-                                        &sync_engine,
-                                        new_parent,
-                                        &account_id,
-                                        token,
-                                    ).await {
-                                        Ok(Some(id)) => Some(id),
-                                        Ok(None) => Some("root".to_string()),
-                                        Err(e) => {
-                                            warn!(account = %account_id, error = %e, "Failed to materialize target folder chain during move");
-                                            None
-                                        }
-                                    }
-                                };
-
-                                // 2. Determine remove_parent (source directory on this account)
-                                let rem_p = if old_parent == InMemoryRoutingTable::ROOT_INO {
-                                    Some("root".to_string())
-                                } else {
-                                    routing_table
-                                        .get_remote_folder_id(old_parent, &account_id)
-                                        .or_else(|| Some("root".to_string()))
-                                };
-
-                                (rem_p, add_p)
-                            } else {
-                                (None, None)
-                            };
-
-                            if let Err(e) = client.rename_file(
-                                &account_id,
-                                token,
-                                &file_id,
-                                &new_name_clone,
-                                remove_parent.as_deref(),
-                                add_parent.as_deref(),
-                            ).await {
-                                warn!(account = %account_id, file_id = %file_id, new_name = %new_name_clone, error = %e, "Failed to rename/move on Google Drive");
-                            } else {
-                                info!(account = %account_id, file_id = %file_id, new_name = %new_name_clone, "Successfully renamed/moved on Google Drive");
-                            }
-                        }
-                    }
-                });
-            }
-
-            info!(old_path, new_path, "Renamed filesystem entry and dispatched cloud renames");
+            self.emit_event(format!("Renamed {old_path} -> {new_path}"));
+            info!(old_path, new_path, "Renamed filesystem entry and synchronized with Google Drive");
             Ok(())
         })
     }
 
-    /// Deletes a file or directory, propagating the deletion to Google Drive.
+    /// Collects remote `(account_id, google_file_id, size_bytes)` deletions for a striped file,
+    /// using cached manifest or downloading it before deletion.
+    async fn collect_striped_cloud_deletions(
+        &self,
+        ino: u64,
+        manifest_account_id: &str,
+        manifest_google_file_id: &str,
+    ) -> Vec<(String, String, u64)> {
+        let mut deletions = Vec::new();
+        let manifest_opt = if let Some((_, cached)) = self.manifest_cache.remove(&ino) {
+            Some(cached)
+        } else if let Ok(token) = self.resolve_account_token_async(manifest_account_id).await
+            && let Ok(resp) = self
+                .client
+                .download_stream(manifest_account_id, &token, manifest_google_file_id, None)
+                .await
+            && let Ok(bytes) = resp.bytes().await
+        {
+            serde_json::from_slice::<FileManifest>(&bytes).ok()
+        } else {
+            None
+        };
+
+        if let Some(manifest) = manifest_opt {
+            for chunk in manifest.chunks {
+                self.sync_engine
+                    .record_local_mutation(&chunk.account_id, &chunk.google_file_id);
+                deletions.push((chunk.account_id, chunk.google_file_id, chunk.byte_len));
+            }
+        }
+        deletions
+    }
+
+    /// Deletes a file or directory, propagating the deletion to Google Drive (including all striped chunks).
     pub fn delete(&self, path: &str) -> Result<(), VfsError> {
         self.execute_vfs_op(Some(path), || {
             let (parent_ino, filename) = self.resolve_path_parent_and_name(path)?;
@@ -1468,9 +2080,11 @@ impl UcloudFsDriver {
                     "Directory not empty".to_string(),
                 ));
             }
+            let is_dir = node.is_directory;
 
-            // Collect remote cloud deletion targets
-            let mut cloud_deletions = Vec::new();
+            let mut cloud_deletions: Vec<(String, String)> = Vec::new();
+            let mut striped_manifest_ref: Option<(String, String)> = None;
+            let mut striped_warning_name: Option<String> = None;
             match &node.location {
                 StorageLocation::SingleAccount { account_id, google_file_id } => {
                     self.sync_engine.record_local_mutation(account_id, google_file_id);
@@ -1484,6 +2098,8 @@ impl UcloudFsDriver {
                 } => {
                     self.sync_engine.record_local_mutation(manifest_account_id, manifest_google_file_id);
                     cloud_deletions.push((manifest_account_id.clone(), manifest_google_file_id.clone()));
+                    striped_manifest_ref = Some((manifest_account_id.clone(), manifest_google_file_id.clone()));
+                    striped_warning_name = Some(format!("{}.CANNOT_ACCESS_WITHOUT_DOWNLOADING.txt", node.name));
                 }
                 StorageLocation::VirtualDirectory => {
                     for (acc_id, folder_id) in self.routing_table.get_all_remote_folder_ids(ino) {
@@ -1494,27 +2110,62 @@ impl UcloudFsDriver {
                 StorageLocation::VirtualWarningNote { .. } => {}
             }
 
+            self.shared_block_cache.invalidate_inode(ino);
+            self.hot_header_cache.remove(&ino);
+
+            if let Some((m_acc, m_fid)) = striped_manifest_ref {
+                let extra_chunks = if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::task::block_in_place(|| {
+                        self.rt_handle
+                            .block_on(self.collect_striped_cloud_deletions(ino, &m_acc, &m_fid))
+                    })
+                } else {
+                    self.rt_handle
+                        .block_on(self.collect_striped_cloud_deletions(ino, &m_acc, &m_fid))
+                };
+                for (acc_id, fid, bytes) in extra_chunks {
+                    self.placement_engine.release_used_bytes(&acc_id, bytes);
+                    cloud_deletions.push((acc_id, fid));
+                }
+            }
+
             let _ = self.routing_table.remove(parent_ino, &filename)?;
             self.notifier.notify_deleted(path);
+            if let Some(warn_name) = striped_warning_name
+                && self.routing_table.remove(parent_ino, &warn_name).is_ok()
+            {
+                let warn_path = crate::routing::sync::format_notify_path(
+                    &self.routing_table,
+                    parent_ino,
+                    &warn_name,
+                );
+                self.notifier.notify_deleted(&warn_path);
+            }
             let parent_path = self.routing_table.get_path_for_inode(parent_ino).unwrap_or_else(|| "/".to_string());
             self.notifier.notify_updated(&parent_path);
 
             if !cloud_deletions.is_empty() {
-                let client = Arc::clone(&self.client);
-                let tokens_map: HashMap<String, String> = self.account_tokens.iter().map(|kv| (kv.key().clone(), kv.value().clone())).collect();
+                let client = self.client.clone();
+                let session = Arc::clone(&self.session);
+                let tokens_map = self.all_token_fallbacks();
                 self.rt_handle.spawn(async move {
                     for (account_id, file_id) in cloud_deletions {
-                        let token_opt = tokens_map
-                            .get(&account_id)
-                            .or_else(|| {
-                                tokens_map
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(&account_id))
-                                    .map(|(_, v)| v)
-                            });
+                        let token_opt = if let Some(mgr) = session.get_account_sync(&account_id) {
+                            mgr.get_valid_access_token().await.ok()
+                        } else {
+                            tokens_map
+                                .get(&account_id)
+                                .or_else(|| {
+                                    tokens_map
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(&account_id))
+                                        .map(|(_, v)| v)
+                                })
+                                .cloned()
+                        };
 
                         if let Some(token) = token_opt {
-                            if let Err(e) = client.delete_file(&account_id, token, &file_id).await {
+                            if let Err(e) = client.delete_file(&account_id, &token, &file_id).await {
                                 warn!(account = %account_id, file_id = %file_id, error = %e, "Failed to delete file on Google Drive");
                             } else {
                                 info!(account = %account_id, file_id = %file_id, "Successfully deleted remote file on Google Drive");
@@ -1526,6 +2177,10 @@ impl UcloudFsDriver {
                 });
             }
 
+            self.emit_event(format!(
+                "{} {path}",
+                if is_dir { "Removed folder" } else { "Deleted" }
+            ));
             info!(path, "Deleted filesystem entry and dispatched cloud deletions");
             Ok(())
         })
@@ -1543,8 +2198,8 @@ impl UcloudFsDriver {
         Some(DetachedOverwrite { node, account_id, google_file_id })
     }
 
-    /// Completes an overwrite. On success the old cloud copy is deleted and its quota released;
-    /// on failure the old routing entry is restored so the original file stays visible and intact.
+    /// Completes an overwrite. On success the old cloud copy is deleted (including striped chunks)
+    /// and its quota released; on failure the old routing entry is restored so the original file stays intact.
     fn finish_overwrite(&self, detached: Option<DetachedOverwrite>, parent_ino: u64, committed: bool) {
         let Some(old) = detached else { return };
         if !committed {
@@ -1565,29 +2220,59 @@ impl UcloudFsDriver {
             }
             return;
         }
-        if let Some(node) = &old.node
-            && matches!(node.location, StorageLocation::SingleAccount { .. })
-        {
-            self.placement_engine.release_used_bytes(&old.account_id, node.size);
+        let mut deletions = vec![(old.account_id.clone(), old.google_file_id.clone())];
+        if let Some(node) = &old.node {
+            self.shared_block_cache.invalidate_inode(node.ino);
+            self.hot_header_cache.remove(&node.ino);
+            match &node.location {
+                StorageLocation::SingleAccount { .. } => {
+                    self.placement_engine.release_used_bytes(&old.account_id, node.size);
+                }
+                StorageLocation::StripedManifest {
+                    manifest_account_id,
+                    manifest_google_file_id,
+                    ..
+                } => {
+                    let warn_name = format!("{}.CANNOT_ACCESS_WITHOUT_DOWNLOADING.txt", node.name);
+                    let _ = self.routing_table.remove(parent_ino, &warn_name);
+                    let m_acc = manifest_account_id.clone();
+                    let m_fid = manifest_google_file_id.clone();
+                    let extra_chunks = if tokio::runtime::Handle::try_current().is_ok() {
+                        tokio::task::block_in_place(|| {
+                            self.rt_handle
+                                .block_on(self.collect_striped_cloud_deletions(node.ino, &m_acc, &m_fid))
+                        })
+                    } else {
+                        self.rt_handle
+                            .block_on(self.collect_striped_cloud_deletions(node.ino, &m_acc, &m_fid))
+                    };
+                    for (acc_id, fid, bytes) in extra_chunks {
+                        self.placement_engine.release_used_bytes(&acc_id, bytes);
+                        deletions.push((acc_id, fid));
+                    }
+                }
+                _ => {}
+            }
         }
         self.sync_engine.record_local_mutation(&old.account_id, &old.google_file_id);
-        let client = Arc::clone(&self.client);
-        let token = self
-            .account_tokens
-            .get(&old.account_id)
-            .map(|t| t.clone())
-            .unwrap_or_default();
+        let client = self.client.clone();
+        let session = Arc::clone(&self.session);
+        let tokens = self.all_token_fallbacks();
         self.rt_handle.spawn(async move {
-            if let Err(e) = client
-                .delete_file(&old.account_id, &token, &old.google_file_id)
-                .await
-            {
-                warn!(
-                    account = %old.account_id,
-                    file_id = %old.google_file_id,
-                    error = %e,
-                    "Failed to delete overwritten file on Google Drive; it may leak quota until the next sync"
-                );
+            for (acc_id, fid) in deletions {
+                let token = if let Some(mgr) = session.get_account_sync(&acc_id) {
+                    mgr.get_valid_access_token().await.unwrap_or_default()
+                } else {
+                    tokens.get(&acc_id).cloned().unwrap_or_default()
+                };
+                if let Err(e) = client.delete_file(&acc_id, &token, &fid).await {
+                    warn!(
+                        account = %acc_id,
+                        file_id = %fid,
+                        error = %e,
+                        "Failed to delete overwritten file on Google Drive; it may leak quota until the next sync"
+                    );
+                }
             }
         });
     }
@@ -1609,7 +2294,10 @@ impl UcloudFsDriver {
 
                 // If no spool was initialized yet (e.g. WriteFile was called without SetFileSize),
                 // initialize spool now from accumulated uploaded_bytes.
-                if wp.write_spool.is_none() && wp.striped_guard.is_none() {
+                if wp.write_spool.is_none()
+                    && wp.striped_guard.is_none()
+                    && wp.striped_uploader.is_none()
+                {
                     let total_bytes = wp.uploaded_bytes.len() as u64;
                     let decision = self
                         .placement_engine
@@ -1624,11 +2312,7 @@ impl UcloudFsDriver {
                     match decision {
                         PlacementDecision::SingleAccount(guard) => {
                             let account_id = guard.account_id.clone();
-                            let token = self
-                                .account_tokens
-                                .get(&account_id)
-                                .map(|t| t.clone())
-                                .unwrap_or_default();
+                            let token = self.resolve_account_token_async(&account_id).await?;
                             let parent_remote = self.ensure_remote_folder_chain(wp.parent_ino, &account_id, &token).await?;
                             let metadata = GoogleFileInput {
                                 name: wp.filename.clone(),
@@ -1639,11 +2323,10 @@ impl UcloudFsDriver {
                             let session_uri = self
                                 .client
                                 .initiate_resumable_upload(&account_id, &token, &metadata)
-                                .await
-                                .unwrap_or_else(|_| format!("http://127.0.0.1:0/mock_session_{fh}"));
+                                .await?;
                             let mut spool = EphemeralWriteHandle::new(
                                 fh,
-                                Arc::clone(&self.client),
+                                self.client.clone(),
                                 account_id,
                                 session_uri,
                                 &self.valve,
@@ -1674,6 +2357,7 @@ impl UcloudFsDriver {
                     // insert_file does not see a false name collision. It is restored if registering the
                     // replacement fails, and its cloud copy is only deleted once the replacement is routed.
                     let overwriting = wp.overwriting_existing.take();
+                    let is_overwrite = overwriting.is_some();
                     let detached =
                         self.detach_overwritten_file(wp.parent_ino, &wp.filename, overwriting);
 
@@ -1682,13 +2366,18 @@ impl UcloudFsDriver {
                         google_file_id: commit_res.file_id.clone(),
                     };
 
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+
                     if let Err(e) = self.routing_table.insert_file(NewFileParams {
                         parent_ino: wp.parent_ino,
                         name: &wp.filename,
                         size: commit_res.total_bytes,
                         mime_type: "application/octet-stream",
-                        modified_time: 1_700_000_000,
-                        created_time: 1_700_000_000,
+                        modified_time: now_secs,
+                        created_time: now_secs,
                         location,
                         web_view_link: None,
                     }) {
@@ -1699,27 +2388,101 @@ impl UcloudFsDriver {
                     self.finish_overwrite(detached, wp.parent_ino, true);
                     self.sync_engine.record_local_upsert(&account_id, &commit_res.file_id);
                     self.notifier.notify_created(&wp.path);
+                    self.emit_event(format!(
+                        "{} {}",
+                        if is_overwrite { "Overwrote" } else { "Uploaded" },
+                        wp.path
+                    ));
                     info!(path = %wp.path, total_bytes = commit_res.total_bytes, "Committed single file upload to VFS");
+                } else if let Some(uploader) = wp.striped_uploader.take() {
+                    let overwriting = wp.overwriting_existing.take();
+                    let is_overwrite = overwriting.is_some();
+                    let detached =
+                        self.detach_overwritten_file(wp.parent_ino, &wp.filename, overwriting);
+
+                    let manifest_acc = uploader.plan().manifest_account_id.clone();
+                    let manifest_parent_remote = if let Ok(tok) = self.resolve_account_token_async(&manifest_acc).await {
+                        self.ensure_hidden_manifest_folder(&manifest_acc, &tok).await
+                    } else {
+                        None
+                    };
+
+                    let (unified_ino, manifest) = match uploader
+                        .commit(
+                            manifest_parent_remote,
+                            &self.client,
+                            &self.routing_table,
+                            |acc| async move { self.resolve_account_token_async(&acc).await },
+                        )
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(e) => {
+                            self.finish_overwrite(detached, wp.parent_ino, false);
+                            return Err(e);
+                        }
+                    };
+
+                    self.manifest_cache.insert(unified_ino, manifest);
+                    self.finish_overwrite(detached, wp.parent_ino, true);
+
+                    if let Some(node) = self.routing_table.get_inode(unified_ino)
+                        && let StorageLocation::StripedManifest {
+                            manifest_account_id,
+                            manifest_google_file_id,
+                            ..
+                        } = &node.location
+                    {
+                        self.sync_engine
+                            .record_local_upsert(manifest_account_id, manifest_google_file_id);
+                    }
+
+                    self.notifier.notify_created(&wp.path);
+                    self.emit_event(format!(
+                        "{} {} (striped)",
+                        if is_overwrite { "Overwrote" } else { "Uploaded" },
+                        wp.path
+                    ));
+                    info!(path = %wp.path, unified_ino, "Committed streaming multi-account striped upload to VFS");
                 } else if let Some(guard) = wp.striped_guard.take() {
                     // Detach (not delete) the file being overwritten: the striped upload below can fail,
                     // in which case the original must survive both in the routing table and on Drive.
                     let overwriting = wp.overwriting_existing.take();
+                    let is_overwrite = overwriting.is_some();
                     let detached =
                         self.detach_overwritten_file(wp.parent_ino, &wp.filename, overwriting);
 
-                    let mut account_tokens = HashMap::new();
-                    for item in self.account_tokens.iter() {
-                        account_tokens.insert(item.key().clone(), item.value().clone());
+                    let mut account_tokens = self.all_token_fallbacks();
+                    for chunk in &guard.plan.chunks {
+                        if !account_tokens.contains_key(&chunk.account_id)
+                            && let Ok(tok) = self.resolve_account_token_async(&chunk.account_id).await
+                        {
+                            account_tokens.insert(chunk.account_id.clone(), tok);
+                        }
+                    }
+                    if !account_tokens.contains_key(&guard.plan.manifest_account_id)
+                        && let Ok(tok) = self
+                            .resolve_account_token_async(&guard.plan.manifest_account_id)
+                            .await
+                    {
+                        account_tokens.insert(guard.plan.manifest_account_id.clone(), tok);
                     }
 
+                    let manifest_parent_remote = if let Some(tok) = account_tokens.get(&guard.plan.manifest_account_id) {
+                        self.ensure_hidden_manifest_folder(&guard.plan.manifest_account_id, tok).await
+                    } else {
+                        None
+                    };
+
                     let chunker = OversizedFileChunker::new(
-                        Arc::clone(&self.client),
+                        self.client.clone(),
                         Arc::clone(&self.routing_table),
                     );
 
                     let unified_ino = match chunker
-                        .upload_striped_file(
+                        .upload_striped_file_with_parent(
                             wp.parent_ino,
+                            manifest_parent_remote,
                             guard,
                             &wp.uploaded_bytes,
                             &account_tokens,
@@ -1747,6 +2510,11 @@ impl UcloudFsDriver {
                     }
 
                     self.notifier.notify_created(&wp.path);
+                    self.emit_event(format!(
+                        "{} {} (striped)",
+                        if is_overwrite { "Overwrote" } else { "Uploaded" },
+                        wp.path
+                    ));
                     info!(path = %wp.path, unified_ino, "Committed multi-account striped upload to VFS");
                 }
             }
@@ -1772,9 +2540,7 @@ impl UcloudFsDriver {
     pub fn unmount(&self) -> Result<(), VfsError> {
         info!("Unmounting ucloud-fs VFS driver");
         self.is_mounted.store(false, Ordering::SeqCst);
-        self.open_handles.clear();
-        self.shared_block_cache.clear();
-        self.hot_header_cache.clear();
+        self.purge_all_caches();
         self.session.lock_and_purge_all_caches();
         Ok(())
     }
@@ -1807,4 +2573,89 @@ impl UcloudFsDriver {
             })
             .collect()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::client::GoogleDriveClient;
+    use crate::network::limiter::MultiTierLimiter;
+    use crate::vfs::notify::MockShellNotifier;
+    use crate::vfs::prompt::AutoAcceptPrompter;
+
+    #[test]
+    fn test_cached_ram_bytes_and_event_sink() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let limiter = Arc::new(MultiTierLimiter::new());
+        let client = ProviderClient::GoogleDrive(Arc::new(GoogleDriveClient::new(limiter).unwrap()));
+        let routing_table = Arc::new(InMemoryRoutingTable::new());
+        let placement_engine = Arc::new(PlacementEngine::new());
+        let session = Arc::new(SessionController::new());
+        let notifier: Arc<dyn ShellNotifier> = Arc::new(MockShellNotifier::new());
+        let sync_engine = Arc::new(DeltaSyncEngine::new(
+            client.clone(),
+            Arc::clone(&routing_table),
+            Arc::clone(&placement_engine),
+            Arc::clone(&session),
+            Arc::clone(&notifier),
+        ));
+        let valve = Arc::new(MemoryBackpressureValve::new());
+        let driver = UcloudFsDriver::new(DriverDependencies {
+            routing_table,
+            placement_engine,
+            session,
+            client,
+            sync_engine,
+            notifier,
+            prompter: Arc::new(AutoAcceptPrompter),
+            valve: Arc::clone(&valve),
+            rt_handle: rt.handle().clone(),
+            volume_label: None,
+        });
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let events_ref = Arc::clone(&events);
+        driver.set_event_sink(Arc::new(move |msg| {
+            events_ref.lock().unwrap().push(msg);
+        }));
+        driver.create_directory("/docs").unwrap();
+        assert_eq!(events.lock().unwrap().as_slice(), &["Created folder /docs"]);
+
+        driver.shared_block_cache.insert(1, 0, Bytes::from(vec![7u8; 4096]));
+        let res = valve.try_acquire(1024).unwrap();
+        assert_eq!(driver.cached_ram_bytes(), 4096 + 1024);
+        drop(res);
+        assert_eq!(driver.cached_ram_bytes(), 4096);
+    }
+
+    #[test]
+    fn test_should_emit_read_access_threshold() {
+        // Empty reads or 0-byte files never emit
+        assert!(!should_emit_read_access(0, 0, 100_000));
+        assert!(!should_emit_read_access(0, 0, 0));
+
+        // Large file (> 64 KiB): header/thumbnail probe <= 64 KiB stays silent
+        assert!(!should_emit_read_access(0, 4096, 1_000_000));
+        assert!(!should_emit_read_access(0, 65_536, 1_000_000));
+        // Reading past 64 KiB emits
+        assert!(should_emit_read_access(65_536, 4096, 1_000_000));
+        assert!(should_emit_read_access(0, 65_537, 1_000_000));
+
+        // Small file (<= 64 KiB): partial read stays silent, full read to EOF emits
+        assert!(!should_emit_read_access(0, 1024, 32_768));
+        assert!(should_emit_read_access(0, 32_768, 32_768));
+        assert!(should_emit_read_access(16_384, 16_384, 32_768));
+    }
+}
+
+/// Returns true only when a read indicates genuine user file access rather than
+/// an Explorer header/thumbnail probe (<= 64 KiB on larger files).
+fn should_emit_read_access(offset: u64, len: usize, file_size: u64) -> bool {
+    const ACCESS_EVENT_THRESHOLD: u64 = 65_536;
+    if len == 0 || file_size == 0 {
+        return false;
+    }
+    let end = offset.saturating_add(len as u64);
+    end > ACCESS_EVENT_THRESHOLD || (file_size <= ACCESS_EVENT_THRESHOLD && end >= file_size)
 }

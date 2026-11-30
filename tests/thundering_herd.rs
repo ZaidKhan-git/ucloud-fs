@@ -28,6 +28,15 @@ async fn test_thundering_herd_token_refresh_stress() {
         expires_at_unix: 0, // Expired at epoch (forces immediate refresh)
         client_id: None,
         client_secret: None,
+        provider: Default::default(),
+        s3_endpoint: None,
+        s3_region: None,
+        s3_bucket: None,
+        s3_prefix: None,
+        s3_quota_bytes: None,
+        s3_force_path_style: false,
+        s3_access_key_id: None,
+        s3_secret_access_key: None,
     };
     let manager = Arc::new(AccountTokenManager::new(
         "stress_user@gmail.com".to_string(),

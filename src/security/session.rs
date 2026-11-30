@@ -1,10 +1,9 @@
 use crate::error::VfsError;
 use crate::security::oauth::AccountTokenManager;
-use std::collections::HashMap;
+use dashmap::DashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
 
 /// Mandatory session duration ceiling: exactly 10 hours (36,000 seconds).
 pub const SESSION_MAX_DURATION: Duration = Duration::from_secs(36_000);
@@ -15,7 +14,8 @@ type PurgeHook = Box<dyn Fn() + Send + Sync + 'static>;
 pub struct SessionController {
     start_instant: Instant,
     is_unlocked: AtomicBool,
-    accounts: RwLock<HashMap<String, Arc<AccountTokenManager>>>,
+    enforce_expiry: AtomicBool,
+    accounts: DashMap<String, Arc<AccountTokenManager>>,
     purge_hooks: std::sync::Mutex<Vec<PurgeHook>>,
 }
 
@@ -26,7 +26,8 @@ impl SessionController {
         Self {
             start_instant: Instant::now(),
             is_unlocked: AtomicBool::new(true),
-            accounts: RwLock::new(HashMap::new()),
+            enforce_expiry: AtomicBool::new(true),
+            accounts: DashMap::new(),
             purge_hooks: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -37,9 +38,21 @@ impl SessionController {
         Self {
             start_instant: start,
             is_unlocked: AtomicBool::new(true),
-            accounts: RwLock::new(HashMap::new()),
+            enforce_expiry: AtomicBool::new(true),
+            accounts: DashMap::new(),
             purge_hooks: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Configures whether the 10-hour monotonic session ceiling is enforced.
+    pub fn set_enforce_expiry(&self, enforce: bool) {
+        self.enforce_expiry.store(enforce, Ordering::SeqCst);
+    }
+
+    /// Returns whether the 10-hour monotonic session ceiling is currently enforced.
+    #[must_use]
+    pub fn is_enforce_expiry(&self) -> bool {
+        self.enforce_expiry.load(Ordering::SeqCst)
     }
 
     /// Registers a purge callback executed upon session expiry or logout.
@@ -54,18 +67,33 @@ impl SessionController {
 
     /// Registers an active account manager.
     pub async fn add_account(&self, manager: Arc<AccountTokenManager>) {
-        let mut accounts = self.accounts.write().await;
-        accounts.insert(manager.account_id.clone(), manager);
+        self.accounts
+            .insert(manager.account_id.clone(), manager);
+    }
+
+    /// Unregisters an account manager (e.g. on live account removal).
+    pub fn remove_account(&self, account_id: &str) {
+        self.accounts.remove(account_id);
     }
 
     /// Retrieves an account token manager if session is active.
     pub async fn get_account(&self, account_id: &str) -> Result<Arc<AccountTokenManager>, VfsError> {
         self.verify_session_active()?;
-        let accounts = self.accounts.read().await;
-        accounts
+        self.accounts
             .get(account_id)
-            .cloned()
+            .map(|entry| Arc::clone(entry.value()))
             .ok_or_else(|| VfsError::NotFound(format!("Account {} not found", account_id)))
+    }
+
+    /// Synchronous non-blocking lookup for an active account token manager.
+    #[must_use]
+    pub fn get_account_sync(&self, account_id: &str) -> Option<Arc<AccountTokenManager>> {
+        if self.verify_session_active().is_err() {
+            return None;
+        }
+        self.accounts
+            .get(account_id)
+            .map(|entry| Arc::clone(entry.value()))
     }
 
     /// Returns whether the session is currently active and unlocked.
@@ -81,7 +109,9 @@ impl SessionController {
             return Err(VfsError::SessionLocked);
         }
 
-        if self.start_instant.elapsed() >= SESSION_MAX_DURATION {
+        if self.enforce_expiry.load(Ordering::SeqCst)
+            && self.start_instant.elapsed() >= SESSION_MAX_DURATION
+        {
             self.lock_and_purge_all_caches();
             return Err(VfsError::SessionLocked);
         }
@@ -106,10 +136,9 @@ impl SessionController {
             }
         }
 
-        // Drain active account credentials
-        if let Ok(mut accounts) = self.accounts.try_write() {
-            accounts.clear();
-        }
+        // Unconditionally clear active account token managers
+        self.accounts.clear();
+        self.accounts.shrink_to_fit();
     }
 
     /// Manually triggers session termination.
@@ -155,6 +184,15 @@ mod tests {
             expires_at_unix: now.elapsed().as_secs() + 5000,
             client_id: None,
             client_secret: None,
+            provider: Default::default(),
+            s3_endpoint: None,
+            s3_region: None,
+            s3_bucket: None,
+            s3_prefix: None,
+            s3_quota_bytes: None,
+            s3_force_path_style: false,
+            s3_access_key_id: None,
+            s3_secret_access_key: None,
         };
         let mgr = Arc::new(AccountTokenManager::new(
             "test_user@gmail.com".to_string(),
@@ -185,7 +223,7 @@ mod tests {
 
         // Verification: purge hook executed and memory wiped
         assert_eq!(expired_purge_count.load(Ordering::SeqCst), 1);
-        assert!(expired_session.accounts.read().await.is_empty());
+        assert!(expired_session.accounts.is_empty());
     }
 
     #[tokio::test]
@@ -202,5 +240,17 @@ mod tests {
         assert!(!session.is_unlocked.load(Ordering::SeqCst));
         assert!(purge_flag.load(Ordering::SeqCst));
         assert!(matches!(session.verify_session_active(), Err(VfsError::SessionLocked)));
+    }
+
+    #[test]
+    fn test_persistent_session_mode_ignores_10h_expiry() {
+        let expired_start = Instant::now() - SESSION_MAX_DURATION - Duration::from_secs(60);
+        let session = SessionController::with_start_instant(expired_start);
+        session.set_enforce_expiry(false);
+        assert!(session.is_unlocked());
+        assert!(session.verify_session_active().is_ok());
+
+        session.set_enforce_expiry(true);
+        assert_eq!(session.verify_session_active(), Err(VfsError::SessionLocked));
     }
 }

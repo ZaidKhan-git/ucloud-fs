@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -8,11 +8,13 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::error::VfsError;
-use crate::network::client::{GoogleChangesList, GoogleDriveClient};
-use crate::routing::inode::{NewFileParams, StorageLocation};
+use crate::network::client::{parse_rfc3339_unix, GoogleChangesList};
+use crate::network::provider::ProviderClient;
+use crate::routing::inode::{NewFileParams, StorageLocation, VirtualInode};
 use crate::routing::placement::PlacementEngine;
 use crate::routing::InMemoryRoutingTable;
 use crate::security::session::SessionController;
+use crate::vfs::driver::EventSink;
 use crate::vfs::notify::ShellNotifier;
 
 /// Statistics gathered during a single delta synchronization reconciliation pass.
@@ -31,7 +33,7 @@ pub enum LocalMutationKind {
 
 /// Real-time delta synchronization engine polling `changes.list` and keeping RAM VFS in sync.
 pub struct DeltaSyncEngine {
-    client: Arc<GoogleDriveClient>,
+    client: ProviderClient,
     routing_table: Arc<InMemoryRoutingTable>,
     placement_engine: Arc<PlacementEngine>,
     session: Arc<SessionController>,
@@ -39,6 +41,9 @@ pub struct DeltaSyncEngine {
     page_tokens: DashMap<String, String>,
     recent_local_mutations: DashMap<(String, String), (LocalMutationKind, Instant)>,
     open_handles: DashMap<u64, Arc<AtomicBool>>,
+    poll_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    event_sink: RwLock<Option<EventSink>>,
+    cache_invalidator: RwLock<Option<Arc<dyn Fn(u64) + Send + Sync>>>,
     poll_interval: Duration,
 }
 
@@ -51,7 +56,7 @@ impl DeltaSyncEngine {
     /// Creates a new `DeltaSyncEngine`.
     #[must_use]
     pub fn new(
-        client: Arc<GoogleDriveClient>,
+        client: impl Into<ProviderClient>,
         routing_table: Arc<InMemoryRoutingTable>,
         placement_engine: Arc<PlacementEngine>,
         session: Arc<SessionController>,
@@ -70,7 +75,7 @@ impl DeltaSyncEngine {
     /// Creates an engine with a custom poll interval (ideal for testing).
     #[must_use]
     pub fn with_poll_interval(
-        client: Arc<GoogleDriveClient>,
+        client: impl Into<ProviderClient>,
         routing_table: Arc<InMemoryRoutingTable>,
         placement_engine: Arc<PlacementEngine>,
         session: Arc<SessionController>,
@@ -78,7 +83,7 @@ impl DeltaSyncEngine {
         poll_interval: Duration,
     ) -> Self {
         Self {
-            client,
+            client: client.into(),
             routing_table,
             placement_engine,
             session,
@@ -86,13 +91,50 @@ impl DeltaSyncEngine {
             page_tokens: DashMap::new(),
             recent_local_mutations: DashMap::new(),
             open_handles: DashMap::new(),
+            poll_locks: DashMap::new(),
+            event_sink: RwLock::new(None),
+            cache_invalidator: RwLock::new(None),
             poll_interval,
+        }
+    }
+
+    /// Registers an optional activity event sink for UI telemetry.
+    pub fn set_event_sink(&self, sink: EventSink) {
+        if let Ok(mut g) = self.event_sink.write() {
+            *g = Some(sink);
+        }
+    }
+
+    /// Registers an optional cache invalidation callback invoked when remote files change or are deleted.
+    pub fn set_cache_invalidator(&self, cb: Arc<dyn Fn(u64) + Send + Sync>) {
+        if let Ok(mut g) = self.cache_invalidator.write() {
+            *g = Some(cb);
+        }
+    }
+
+    fn invalidate_cache_for_inode(&self, ino: u64) {
+        let cb = self.cache_invalidator.read().ok().and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f(ino);
+        }
+    }
+
+    fn emit_event(&self, msg: String) {
+        let sink = self.event_sink.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = sink {
+            cb(msg);
         }
     }
 
     /// Sets or updates the starting page token for delta polling on an account.
     pub fn set_start_page_token(&self, account_id: &str, token: String) {
         self.page_tokens.insert(account_id.to_string(), token);
+    }
+
+    /// Returns true if a starting page token is present for `account_id`.
+    #[must_use]
+    pub fn has_start_page_token(&self, account_id: &str) -> bool {
+        self.page_tokens.contains_key(account_id)
     }
 
     /// Records a local deletion to prevent "self-echo" flicker in changes.list.
@@ -105,13 +147,17 @@ impl DeltaSyncEngine {
         self.record_local_mutation_kind(account_id, file_id, LocalMutationKind::Upsert);
     }
 
-    /// Records a local mutation with explicit kind.
+    /// Records a local mutation with explicit kind, pruning expired entries opportunistically.
     pub fn record_local_mutation_kind(
         &self,
         account_id: &str,
         file_id: &str,
         kind: LocalMutationKind,
     ) {
+        if self.recent_local_mutations.len() > 256 {
+            self.recent_local_mutations
+                .retain(|_, (_, ts)| ts.elapsed() < Self::SELF_ECHO_TTL);
+        }
         self.recent_local_mutations.insert(
             (account_id.to_string(), file_id.to_string()),
             (kind, Instant::now()),
@@ -214,6 +260,16 @@ impl DeltaSyncEngine {
             if is_removed {
                 deletions.push(change);
             } else if let Some(file) = &change.file {
+                if file
+                    .app_properties
+                    .as_ref()
+                    .and_then(|props| props.get("ucloud_chunk"))
+                    .is_some_and(|v| v == "true")
+                    || file.name.starts_with(".ucloud_chunk_")
+                    || file.name.ends_with(".ucloud_manifest.json")
+                {
+                    continue;
+                }
                 let is_folder = file.mime_type == "application/vnd.google-apps.folder";
                 if is_folder {
                     folders.push(change);
@@ -247,6 +303,7 @@ impl DeltaSyncEngine {
                 }
 
                 if let Some(node) = self.routing_table.get_inode(ino) {
+                    self.invalidate_cache_for_inode(ino);
                     let is_striped = matches!(node.location, StorageLocation::StripedManifest { .. });
                     let _ = self.routing_table.remove(node.parent_ino, &node.name);
                     let del_path = if let Some(parent_path) = self.routing_table.get_path_for_inode(node.parent_ino) {
@@ -462,6 +519,7 @@ impl DeltaSyncEngine {
                 file.parents.as_deref(),
                 existing_parent_ino,
             );
+            let mtime = parse_rfc3339_unix(file.modified_time.as_deref());
 
             if let Some(existing_ino) = existing_ino {
                 let existing_size = self
@@ -469,26 +527,39 @@ impl DeltaSyncEngine {
                     .get_inode(existing_ino)
                     .map(|n| n.size)
                     .unwrap_or(0);
-                let size = file
-                    .size
-                    .as_ref()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(existing_size);
+                let size = if VirtualInode::is_google_workspace_mime(&file.mime_type) {
+                    VirtualInode::workspace_url_shortcut_content(
+                        &file.id,
+                        file.web_view_link.as_deref(),
+                    )
+                    .len() as u64
+                } else {
+                    file.size
+                        .as_ref()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(existing_size)
+                };
+                let remote_display_name = if VirtualInode::is_google_workspace_mime(&file.mime_type) {
+                    VirtualInode::workspace_shortcut_name(&file.name)
+                } else {
+                    file.name.clone()
+                };
                 let effective_display_name = self.routing_table.update_existing_file(
                     existing_ino,
                     parent_ino,
-                    &file.name,
+                    &remote_display_name,
                     size,
-                    0,
+                    mtime,
                 );
 
-                let display_name = effective_display_name.as_deref().unwrap_or(&file.name);
+                let display_name = effective_display_name.as_deref().unwrap_or(&remote_display_name);
                 let notify_path = Self::format_notify_path(
                     &self.routing_table,
                     parent_ino,
                     display_name,
                 );
                 self.notifier.notify_updated(&notify_path);
+                self.invalidate_cache_for_inode(existing_ino);
                 stats.updated += 1;
                 debug!(
                     ino = existing_ino,
@@ -511,10 +582,10 @@ impl DeltaSyncEngine {
                     name: &file.name,
                     size,
                     mime_type: &file.mime_type,
-                    modified_time: 0,
-                    created_time: 0,
+                    modified_time: mtime,
+                    created_time: mtime,
                     location,
-                    web_view_link: None,
+                    web_view_link: file.web_view_link.clone(),
                 }) {
                     Ok(new_ino) => {
                         let display_name = self
@@ -566,16 +637,31 @@ impl DeltaSyncEngine {
             self.set_start_page_token(account_id, tok.clone());
         }
 
+        if stats.created + stats.updated + stats.deleted > 0 {
+            self.emit_event(format!(
+                "Synced {account_id}: +{} ~{} -{}",
+                stats.created, stats.updated, stats.deleted
+            ));
+        }
+
         Ok(stats)
     }
 
-    /// Single poll cycle for an account.
+    /// Single poll cycle for an account, serialized per-account to prevent concurrent page-token races.
     pub async fn poll_account(
         &self,
         account_id: &str,
         access_token: &str,
     ) -> Result<SyncStats, VfsError> {
-        let page_token = self
+        let lock = Arc::clone(
+            self.poll_locks
+                .entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .value(),
+        );
+        let _poll_guard = lock.lock().await;
+
+        let mut page_token = self
             .page_tokens
             .get(account_id)
             .map(|t| t.clone())
@@ -583,20 +669,30 @@ impl DeltaSyncEngine {
                 VfsError::InternalFault(format!("No start page token found for account '{account_id}'"))
             })?;
 
-        let changes = self
-            .client
-            .list_changes(account_id, access_token, &page_token)
-            .await?;
+        let mut total_stats = SyncStats::default();
+        loop {
+            let changes = self
+                .client
+                .list_changes(account_id, access_token, &page_token)
+                .await?;
 
-        let res = self.apply_changes(account_id, &changes, access_token).await;
+            let page_stats = self.apply_changes(account_id, &changes, access_token).await?;
+            total_stats.deleted += page_stats.deleted;
+            total_stats.created += page_stats.created;
+            total_stats.updated += page_stats.updated;
 
-        if let Some(tok) = &changes.new_start_page_token {
-            self.set_start_page_token(account_id, tok.clone());
-        } else if let Some(tok) = &changes.next_page_token {
-            self.set_start_page_token(account_id, tok.clone());
+            if let Some(tok) = &changes.new_start_page_token {
+                self.set_start_page_token(account_id, tok.clone());
+                break;
+            } else if let Some(tok) = &changes.next_page_token && !tok.is_empty() && tok != &page_token {
+                self.set_start_page_token(account_id, tok.clone());
+                page_token = tok.clone();
+            } else {
+                break;
+            }
         }
 
-        res
+        Ok(total_stats)
     }
 
     /// Spawns the background delta polling loop across accounts.

@@ -1,0 +1,57 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="light"] {
+  --bg-shell: #f3f3f3;
+  --bg-panel: #eceef2;
+  --bg-card: #ffffff;
+  --bg-elevated: #f9fafb;
+  --border-subtle: #e2e5ec;
+  --border-strong: rgba(12, 140, 233, 0.45);
+  --text-primary: #181a1f;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+  --accent-primary: #0c8ce9;
+  --status-success: #15803d;
+  --status-warning: #b45309;
+  --status-danger: #b91c1c;
+  --tint-success: #ecfdf5;
+  --tint-warning: #fffbeb;
+  --tint-danger: #fef2f2;
+  --tint-accent: #eff6ff;
+  --tint-neutral: #f1f3f6;
+}
+
+[data-theme="dark"] {
+  --bg-shell: #141416;
+  --bg-panel: #0f1012;
+  --bg-card: #1e1f22;
+  --bg-elevated: #26272b;
+  --border-subtle: #2a2b2f;
+  --border-strong: #34363c;
+  --text-primary: #eaecef;
+  --text-secondary: #9ca3af;
+  --text-muted: #71717a;
+  --accent-primary: #3b82f6;
+  --status-success: #22c55e;
+  --status-warning: #f59e0b;
+  --status-danger: #ef4444;
+  --tint-success: #14291d;
+  --tint-warning: #2b2113;
+  --tint-danger: #2c181b;
+  --tint-accent: #16243a;
+  --tint-neutral: #222327;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  background: var(--bg-shell);
+  color: var(--text-primary);
+  user-select: none;
+  overflow: hidden;
+}
