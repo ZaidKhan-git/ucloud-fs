@@ -6,10 +6,6 @@
 
 ---
 
-#### Designed by [Zaid Khan](https://github.com/ZaidKhan-git/) · Built with [Gemini](https://gemini.google.com/)
-
----
-
 ## Key Features
 
 - **Native Windows Drive (`X:\`) + Tauri 2 Command Deck**: Mounts as a real Explorer volume alongside a frameless Windows 11 Command Deck UI (`Drive`, `Accounts`, `Activity`, `Settings`) with Light/Dark themes, a first-launch Welcome guide, a `?` Help modal, Figma app/tray icon branding, and System Tray hide-on-close while mounted.
