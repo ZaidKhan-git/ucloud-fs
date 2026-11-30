@@ -31,32 +31,68 @@
 
 ---
 
-## Quick Start
+## Download & Quick Start
 
-### Desktop GUI (Recommended)
+### 1. Download
+- **Pre-built Binaries (Easiest):** Download `ucloud-fs-desktop.exe` (GUI) and/or `ucloud-fs.exe` (CLI) from the [GitHub Releases](https://github.com/ZaidKhan-git/ucloud-fs/releases) page.
+- **Or Build From Source:** See [Building & Testing From Source](#building--testing-from-source) below.
 
-Run the compiled Tauri 2 Command Deck binary:
+### 2. Desktop GUI (Recommended)
 
-```powershell
-.\target\x86_64-pc-windows-gnu\release\ucloud-fs-desktop.exe
-```
+Run `ucloud-fs-desktop.exe` (or `.\target\x86_64-pc-windows-gnu\release\ucloud-fs-desktop.exe` if built from source):
 
 1. Open the **Accounts** tab and click **+ Connect** to link Google Drive, OneDrive, Dropbox, or an S3-compatible bucket.
-2. Open the **Settings** tab to choose your drive letter, volume label, theme, and **Upload Routing Policy** (`Most Free`, `Round-Robin`, or `Custom Priority`).
-3. Open the **Drive** tab and click **Connect Drive X:**. Use **Sync Now** anytime to reconcile remote cloud changes and refresh quotas.
+2. Open the **Settings** tab to choose your drive letter (default `X:`), volume label, theme, and **Upload Routing Policy** (`Most Free`, `Round-Robin`, or `Custom Priority`).
+3. Open the **Drive** tab and click **Connect Drive X:**. Your unified cloud drive will appear in Windows Explorer. Use **Sync Now** anytime to reconcile remote cloud changes and refresh quotas.
 
-### CLI Usage
+### 3. CLI Usage (`ucloud-fs.exe`)
 
 ```powershell
 # Link an OAuth account (Google Drive, OneDrive, or Dropbox)
-.\target\x86_64-pc-windows-gnu\release\ucloud-fs.exe login --provider google
+.\ucloud-fs.exe login --provider google
 
-# Check linked accounts and quotas
-.\target\x86_64-pc-windows-gnu\release\ucloud-fs.exe status
+# Add another account or check linked accounts & quotas
+.\ucloud-fs.exe add-account --provider google
+.\ucloud-fs.exe status
 
-# Mount the virtual drive
-.\target\x86_64-pc-windows-gnu\release\ucloud-fs.exe mount X:
+# Mount the virtual drive (add --auto-chunk for headless >20 MiB striping)
+.\ucloud-fs.exe mount X:
 ```
+
+> **Optional Passphrase Vault (CLI Only):** Set `UCLOUD_PASSPHRASE` in your environment before running CLI commands to encrypt `vault.enc` with `Argon2id + ChaCha20-Poly1305` instead of Windows DPAPI.
+
+---
+
+## User Manual
+
+### Command Deck Tabs (GUI)
+- **Drive:** Mount/unmount your virtual drive, trigger **Sync Now**, view the **Unified Pool Capacity** bar (`Photos · Videos · Docs & Other`), and drag-reorder accounts when using **Custom Priority**.
+- **Accounts:** Connect or remove Google Drive, OneDrive, Dropbox, and S3-compatible buckets (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi), and monitor per-account health. *(Disconnect the drive before adding new accounts.)*
+- **Activity:** Watch real-time mount, sync, upload, and file-access events alongside live **RAM Buffer** usage (`150 MB` ceiling).
+- **Settings:** Configure Drive Letter, Volume Label, Light/Dark theme, **20 MiB Striping**, **High Security** (10-hour auto-lock), and **Upload Routing Policy**.
+- **`?` Help Button (Top-Right):** Opens the built-in quick guide anytime.
+
+---
+
+## How to Create Your Own Google OAuth Client ID & Secret
+
+Because `ucloud-fs` does not hardcode personal OAuth secrets in the public repository, you can create your own free Google Cloud OAuth credentials in ~2 minutes:
+
+1. Go to the [Google Cloud Console](https://console.cloud.google.com/) and create a new project (e.g., `ucloud-fs`).
+2. Open **APIs & Services → Library**, search for **Google Drive API**, and click **Enable**.
+3. Open **APIs & Services → OAuth consent screen**:
+   - Choose **External** (or **Internal** if using Google Workspace) and fill in the app name & your email.
+   - Under **Test users**, add the Gmail address(es) you plan to connect.
+4. Open **APIs & Services → Credentials → + Create Credentials → OAuth client ID**:
+   - Application type: **Desktop app**
+   - Click **Create** and copy your **Client ID** and **Client Secret**.
+5. **Use them in `ucloud-fs`:**
+   - **Option A (`.env` file):** Copy `.env.example` to `.env` in the same folder as the `.exe` (or repo root) and paste:
+     ```env
+     UCLOUD_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+     UCLOUD_GOOGLE_CLIENT_SECRET=your-client-secret
+     ```
+   - **Option B (In-App / CLI):** Uncheck **Use built-in app** in the GUI's Google Drive sign-in form and paste your Client ID & Secret directly, or run `ucloud-fs.exe set-credentials`.
 
 ---
 
@@ -87,6 +123,12 @@ cargo test -p ucloud-fs
 # 3. Build optimized release binaries (CLI + Tauri 2 Desktop)
 cargo build --release --workspace
 ```
+
+---
+
+## Contributing & Developers Welcome!
+
+We welcome developers, Rustaceans, and frontend contributors to explore `ucloud-fs`, report issues, and submit Pull Requests! Whether you want to add new cloud providers, improve streaming performance, or polish the Command Deck UI, check out [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) to get started.
 
 ---
 
