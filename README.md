@@ -67,8 +67,9 @@ Run the compiled Tauri 2 Command Deck binary:
 ## Documentation
 
 - [Architecture & System Design](docs/ARCHITECTURE.md) — Tauri 2 + Rust VFS architecture, `ProviderClient` dispatch, S3 SigV4 & multipart buffering, `PlacementEngine`, and security model.
-- [Changelog](CHANGELOG.md) — Version history from v1.0 through v3.0.0.
-- [System Requirements (SRD)](docs/SRD.md) — Core VFS invariants and streaming specifications.
+- [Changelog](CHANGELOG.md) — Version history from v1.0 through v3.0.1.
+- [System Requirements (SRD)](docs/SRD.md) — Core VFS invariants, security model, and v3.0.1 specifications.
+- [Contributing Guide](CONTRIBUTING.md) — Local `.env` setup, build/test commands, and PR guidelines.
 
 ---
 

@@ -1,10 +1,10 @@
-# ucloud-fs v3.0 Architecture
+# ucloud-fs v3.0.1 Architecture
 
 ## 1. High-Level Overview
 
 `ucloud-fs` is structured as a Cargo workspace with two crates and an embedded frontend:
 - **`ucloud-fs` (`src/`)**: Core VFS library and CLI binary (`ucloud-fs.exe`). Owns WinFsp callbacks, in-memory routing, placement policies, streaming caches, encryption, and cloud provider clients.
-- **`ucloud-fs-desktop` (`src-tauri/` + `ui/`)**: Tauri 2 desktop shell (`ucloud-fs-desktop.exe`) embedding the React + Vite + Tailwind CSS v4 Command Deck (`ui/dist`) via `custom-protocol`.
+- **`ucloud-fs-desktop` (`src-tauri/` + `ui/`)**: Tauri 2 desktop shell (`ucloud-fs-desktop.exe`) embedding the React + Vite + Tailwind CSS v4 Command Deck (`ui/dist`) via `custom-protocol`, with custom Figma app/tray icons (`src-tauri/icons/icon.ico`, `icon.png`) and first-launch Welcome / `?` Help modals.
 
 ```mermaid
 flowchart TB
@@ -47,7 +47,7 @@ flowchart TB
 ### 2.1 Virtual Filesystem & Memory Management (`src/vfs/`, `src/stream/`)
 - **`UcloudFsDriver` (`src/vfs/driver.rs`)**: Translates WinFsp IRPs (`open`, `read`, `create`, `write`, `cleanup`, `rename`, `delete`, `create_directory`) into lock-free async operations without writing files to local disk.
 - **`SharedBlockCache` + `MemoryBackpressureValve` (`src/stream/backpressure.rs`)**: Caches `512 KB` read blocks in RAM with paced 16-block readahead under a `150 MB` global ceiling (`DEFAULT_MAX_CEILING_BYTES`). `UcloudFsDriver::cached_ram_bytes()` reports `shared_block_cache.cached_bytes() + valve.current_usage()` to the Activity telemetry bar.
-- **Activity Deduplication**: `UcloudFsDriver::emit_access_event` records `"Accessed <path>"` on `ReadShared` opens with a `15s` per-inode cooldown (`recent_access_events`) so Windows Explorer thumbnail/EXIF multi-opens do not flood the `100`-entry `AppState.events` ring buffer.
+- **Activity Deduplication**: `UcloudFsDriver::read()` calls `emit_access_event` only when `should_emit_read_access(offset, len, source.file_size)` is true (`> 64 KiB` read, or EOF for files `<= 64 KiB`), with a `15s` per-inode cooldown (`recent_access_events`) so Explorer directory scans and thumbnail probes do not flood the `100`-entry `AppState.events` ring buffer.
 
 ### 2.2 Multi-Cloud Dispatch & S3 Integration (`src/network/`)
 - **`ProviderClient` (`src/network/provider.rs`)**: Static-dispatch enum (`GoogleDrive`, `OneDrive`, `Dropbox`, `S3`, `Multi`) sharing `MultiTierLimiter` rate limiting (`src/network/limiter.rs`).
@@ -69,4 +69,4 @@ flowchart TB
   - OAuth providers poll `changes.list` via `DeltaSyncEngine` (serialized per-account via `poll_locks`, skipping `*.ucloud_manifest.json`, preserving `open_handles` and `30s` `SELF_ECHO_TTL`, and invalidating `SharedBlockCache` on remote edits/deletes).
   - S3 accounts reconcile on `Sync Now` via a single `ListObjectsV2` pass that updates `used_bytes` and prunes deleted keys (`InMemoryRoutingTable::prune_account_missing_keys`).
 - **Account Health & Concurrent Refresh**: `refresh_account_statuses` runs under `refresh_lock` using `tokio::task::JoinSet`, renews expiring OAuth tokens in a single `save_vault_creds` write, and tracks `healthy`, `last_error`, and `last_synced_unix` per account.
-- **Credential Vault (`src/security/vault.rs`)**: Desktop GUI encrypts `vault.enc` with Windows DPAPI (`UCLOUD_DPAPI_V1:`); CLI supports `Argon2id` + `ChaCha20-Poly1305` with `ZeroizeOnDrop`. Embedded Google OAuth credentials in `src-tauri/src/main.rs` serve as an optional convenience for desktop users who do not provide their own Client ID & Secret; OAuth flows can be cancelled mid-flight via `cancel_oauth` (`watch::Sender<bool>`).
+- **Credential Vault & OAuth Loading (`src/security/vault.rs`, `src/security/oauth.rs`)**: Desktop GUI encrypts `vault.enc` with Windows DPAPI (`UCLOUD_DPAPI_V1:`); CLI supports DPAPI (`UCLOUD_DPAPI_V1\0`) or `Argon2id` + `ChaCha20-Poly1305` (`UCLOUD_PASSPHRASE`) with `ZeroizeOnDrop`. Account linking (`add_account`, `add_s3_account`) is guarded by `ensure_unmounted` while mounted. Default Google OAuth credentials are never hardcoded in public source; they are loaded at runtime from `UCLOUD_GOOGLE_CLIENT_ID` / `UCLOUD_GOOGLE_CLIENT_SECRET` (process env or local `.env` via `load_google_oauth_from_env()`), and OAuth flows can be cancelled mid-flight via `cancel_oauth` (`watch::Sender<bool>`).
