@@ -6,6 +6,8 @@ pub trait ShellNotifier: Send + Sync {
     fn notify_created(&self, path: &str);
     fn notify_deleted(&self, path: &str);
     fn notify_updated(&self, path: &str);
+    fn notify_drive_added(&self) {}
+    fn notify_drive_removed(&self) {}
 }
 
 /// Windows Explorer shell notifier invoking `SHChangeNotify`.
@@ -97,6 +99,16 @@ impl ShellNotifier for WindowsShellNotifier {
         let dos = self.to_dos_path(path);
         self.send_raw(windows_sys::Win32::UI::Shell::SHCNE_UPDATEDIR, &dos);
     }
+
+    fn notify_drive_added(&self) {
+        let root = self.to_dos_path("/");
+        self.send_raw(windows_sys::Win32::UI::Shell::SHCNE_DRIVEADD, &root);
+    }
+
+    fn notify_drive_removed(&self) {
+        let root = self.to_dos_path("/");
+        self.send_raw(windows_sys::Win32::UI::Shell::SHCNE_DRIVEREMOVED, &root);
+    }
 }
 
 /// Mock shell notifier recording all notifications in memory for verification.
@@ -142,5 +154,36 @@ impl ShellNotifier for MockShellNotifier {
         if let Ok(mut g) = self.events.lock() {
             g.push(("UPDATE".to_string(), path.to_string()));
         }
+    }
+
+    fn notify_drive_added(&self) {
+        if let Ok(mut g) = self.events.lock() {
+            g.push(("DRIVE_ADD".to_string(), "/".to_string()));
+        }
+    }
+
+    fn notify_drive_removed(&self) {
+        if let Ok(mut g) = self.events.lock() {
+            g.push(("DRIVE_REMOVE".to_string(), "/".to_string()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MockShellNotifier, ShellNotifier};
+
+    #[test]
+    fn test_mock_shell_notifier_drive_events() {
+        let notifier = MockShellNotifier::new();
+        notifier.notify_drive_added();
+        notifier.notify_drive_removed();
+        assert_eq!(
+            notifier.get_events(),
+            vec![
+                ("DRIVE_ADD".to_string(), "/".to_string()),
+                ("DRIVE_REMOVE".to_string(), "/".to_string()),
+            ]
+        );
     }
 }

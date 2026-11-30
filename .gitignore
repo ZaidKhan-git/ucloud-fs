@@ -1,20 +1,37 @@
-# Rust build artifacts
+# Rust & Tauri build artifacts
 /target/
+/src-tauri/target/
 /dist/
+/ui/node_modules/
+/ui/dist/
+/ui/.vite/
+/ui/node_modules/.vite-temp/
 **/*.rs.bk
 *.pdb
+*.log
 
 # Local environment & secret files (Google Cloud OAuth, credentials, session tokens)
 .env
 .env.*
 *.env
+!.env.example
 credentials.json
 client_credentials.json
 .client_credentials.json
 client_secret*.json
 *.token
 *.enc
+*.key
+*.pem
+*.pfx
 vault.enc
+
+# Developer-only plans, AI workflows & knowledge graph (kept locally, excluded from public repo)
+.agents/
+design_draft.md
+docs/designs/
+docs/v2_implementation_plan.md
+graphify-out/
 
 # OS-generated files & noise
 Thumbs.db

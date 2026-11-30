@@ -138,6 +138,7 @@ async fn test_web_ui_deletion_sync() {
                         parents: None,
                         modified_time: None,
                         app_properties: None,
+                        web_view_link: None,
                     })
                 } else {
                     None
@@ -399,6 +400,7 @@ async fn test_remote_creation_and_update() {
                 parents: None,
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,
@@ -437,6 +439,7 @@ async fn test_remote_creation_and_update() {
                 parents: None,
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,
@@ -683,6 +686,7 @@ async fn test_delta_sync_preserves_disambiguated_folder_and_file_names() {
                     parents: None,
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
             GoogleChangeItem {
@@ -697,6 +701,7 @@ async fn test_delta_sync_preserves_disambiguated_folder_and_file_names() {
                     parents: None,
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
             GoogleChangeItem {
@@ -711,6 +716,7 @@ async fn test_delta_sync_preserves_disambiguated_folder_and_file_names() {
                     parents: Some(vec![folder_id_1.to_string()]),
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
         ],
@@ -902,6 +908,7 @@ async fn test_adversarial_nested_parent_preservation_and_shell_notification_path
                 parents: None,
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,
@@ -957,6 +964,7 @@ async fn test_adversarial_nested_parent_preservation_and_shell_notification_path
                 parents: None,
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,
@@ -1001,6 +1009,7 @@ async fn test_adversarial_nested_parent_preservation_and_shell_notification_path
                 parents: Some(vec![]),
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,
@@ -1039,6 +1048,7 @@ async fn test_adversarial_nested_parent_preservation_and_shell_notification_path
                 parents: Some(vec![]),
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,
@@ -1074,6 +1084,7 @@ async fn test_adversarial_nested_parent_preservation_and_shell_notification_path
                 parents: Some(vec!["root".to_string()]),
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,
@@ -1238,6 +1249,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                     parents: None,
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
             GoogleChangeItem {
@@ -1252,6 +1264,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                     parents: None,
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
         ],
@@ -1278,6 +1291,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                     parents: None,
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
             GoogleChangeItem {
@@ -1292,6 +1306,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                     parents: None,
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
         ],
@@ -1318,6 +1333,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                     parents: None,
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
             GoogleChangeItem {
@@ -1332,6 +1348,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                     parents: None,
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
         ],
@@ -1358,6 +1375,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                     parents: None,
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
             GoogleChangeItem {
@@ -1372,6 +1390,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                     parents: None,
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
         ],
@@ -1460,6 +1479,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                     parents: None, // parents omitted!
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
             GoogleChangeItem {
@@ -1474,6 +1494,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                     parents: None, // parents omitted!
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
         ],
@@ -1557,6 +1578,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                 parents: None,
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,
@@ -1622,6 +1644,7 @@ async fn test_delta_sync_collision_multi_iteration_stress_matrix() {
                 parents: None,
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,
@@ -1744,6 +1767,7 @@ async fn test_adversarial_nested_collision_and_unknown_parent_preservation() {
                 parents: Some(vec!["unknown_ghost_parent_fid".to_string()]),
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,
@@ -1789,6 +1813,7 @@ async fn test_out_of_order_nested_folder_hydration() {
             parents: Some(vec!["child_123".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "file_doc".to_string(),
@@ -1799,6 +1824,7 @@ async fn test_out_of_order_nested_folder_hydration() {
             parents: Some(vec!["child_123".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "child_123".to_string(),
@@ -1809,6 +1835,7 @@ async fn test_out_of_order_nested_folder_hydration() {
             parents: Some(vec!["parent_456".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "parent_456".to_string(),
@@ -1819,6 +1846,7 @@ async fn test_out_of_order_nested_folder_hydration() {
             parents: Some(vec!["root".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "ext_boundary".to_string(),
@@ -1829,6 +1857,7 @@ async fn test_out_of_order_nested_folder_hydration() {
             parents: Some(vec!["unfetched_external_root_999".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
     ];
 
@@ -1967,6 +1996,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["cycle_b".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "cycle_b".to_string(),
@@ -1977,6 +2007,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["cycle_a".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         // Self-cycle
         GoogleFileMetadata {
@@ -1988,6 +2019,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["self_s".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         // 3-cycle
         GoogleFileMetadata {
@@ -1999,6 +2031,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["cycle_y".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "cycle_y".to_string(),
@@ -2009,6 +2042,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["cycle_z".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "cycle_z".to_string(),
@@ -2019,6 +2053,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["cycle_x".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         // Healthy hierarchy (delivered in reverse: Grandchild -> Child -> Root)
         GoogleFileMetadata {
@@ -2030,6 +2065,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["h_child".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "h_child".to_string(),
@@ -2040,6 +2076,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["h_root".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "h_root".to_string(),
@@ -2050,6 +2087,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["root".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         // Orphan tree (parent not in fetched set): reverse order Grandchild -> Child -> Root
         GoogleFileMetadata {
@@ -2061,6 +2099,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["o_child".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "o_child".to_string(),
@@ -2071,6 +2110,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["o_root".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "o_root".to_string(),
@@ -2081,6 +2121,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["ext_missing_parent_9999".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         // Files
         GoogleFileMetadata {
@@ -2092,6 +2133,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["cycle_a".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "file_in_b".to_string(),
@@ -2102,6 +2144,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["cycle_b".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "file_in_s".to_string(),
@@ -2112,6 +2155,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["self_s".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "file_in_h_grandchild".to_string(),
@@ -2122,6 +2166,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["h_grandchild".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "file_in_o_grandchild".to_string(),
@@ -2132,6 +2177,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["o_grandchild".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
         GoogleFileMetadata {
             id: "file_ghost_parent".to_string(),
@@ -2142,6 +2188,7 @@ async fn test_adversarial_hydration_cycles_limits_and_orphans() {
             parents: Some(vec!["completely_unknown_folder_id".to_string()]),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         },
     ];
 
@@ -2244,6 +2291,7 @@ async fn test_adversarial_16_pass_limit_and_deep_reverse_chain() {
             parents: Some(parent),
             trashed: Some(false),
             app_properties: None,
+            web_view_link: None,
         });
     }
 
@@ -2257,6 +2305,7 @@ async fn test_adversarial_16_pass_limit_and_deep_reverse_chain() {
         parents: Some(vec!["chain_level_15".to_string()]),
         trashed: Some(false),
         app_properties: None,
+        web_view_link: None,
     });
     files.push(GoogleFileMetadata {
         id: "file_in_l19".to_string(),
@@ -2267,6 +2316,7 @@ async fn test_adversarial_16_pass_limit_and_deep_reverse_chain() {
         parents: Some(vec!["chain_level_19".to_string()]),
         trashed: Some(false),
         app_properties: None,
+        web_view_link: None,
     });
 
     let data = HydratedAccountData {
@@ -2348,6 +2398,7 @@ async fn test_adversarial_out_of_order_hydration_with_cross_account_collisions()
                 parents: Some(vec!["root".to_string()]),
                 trashed: Some(false),
                 app_properties: None,
+                web_view_link: None,
             },
             GoogleFileMetadata {
                 id: "f_notes_alice".to_string(),
@@ -2358,6 +2409,7 @@ async fn test_adversarial_out_of_order_hydration_with_cross_account_collisions()
                 parents: Some(vec!["f_proj_alice".to_string()]),
                 trashed: Some(false),
                 app_properties: None,
+                web_view_link: None,
             },
         ],
     };
@@ -2391,6 +2443,7 @@ async fn test_adversarial_out_of_order_hydration_with_cross_account_collisions()
                 parents: Some(vec!["f_deep_bob".to_string()]),
                 trashed: Some(false),
                 app_properties: None,
+                web_view_link: None,
             },
             GoogleFileMetadata {
                 id: "f_ext_child".to_string(),
@@ -2401,6 +2454,7 @@ async fn test_adversarial_out_of_order_hydration_with_cross_account_collisions()
                 parents: Some(vec!["f_ext1".to_string()]),
                 trashed: Some(false),
                 app_properties: None,
+                web_view_link: None,
             },
             GoogleFileMetadata {
                 id: "f_deep_bob".to_string(),
@@ -2411,6 +2465,7 @@ async fn test_adversarial_out_of_order_hydration_with_cross_account_collisions()
                 parents: Some(vec!["f_proj_bob".to_string()]),
                 trashed: Some(false),
                 app_properties: None,
+                web_view_link: None,
             },
             GoogleFileMetadata {
                 id: "f_ext2".to_string(),
@@ -2421,6 +2476,7 @@ async fn test_adversarial_out_of_order_hydration_with_cross_account_collisions()
                 parents: Some(vec!["unfetched_ext_drive_root".to_string()]),
                 trashed: Some(false),
                 app_properties: None,
+                web_view_link: None,
             },
             GoogleFileMetadata {
                 id: "f_ext1".to_string(),
@@ -2431,6 +2487,7 @@ async fn test_adversarial_out_of_order_hydration_with_cross_account_collisions()
                 parents: Some(vec!["unfetched_ext_drive_root".to_string()]),
                 trashed: Some(false),
                 app_properties: None,
+                web_view_link: None,
             },
             GoogleFileMetadata {
                 id: "f_proj_bob".to_string(),
@@ -2441,6 +2498,7 @@ async fn test_adversarial_out_of_order_hydration_with_cross_account_collisions()
                 parents: Some(vec!["root".to_string()]),
                 trashed: Some(false),
                 app_properties: None,
+                web_view_link: None,
             },
         ],
     };
@@ -2565,6 +2623,7 @@ async fn test_web_ui_upload_in_subfolder_does_not_multiply_root_folders_and_dele
                     parents: Some(vec!["root".to_string()]),
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
             GoogleChangeItem {
@@ -2579,6 +2638,7 @@ async fn test_web_ui_upload_in_subfolder_does_not_multiply_root_folders_and_dele
                     parents: Some(vec![work_fid.to_string()]), // Inside WorkDocs!
                     modified_time: None,
                     app_properties: None,
+                    web_view_link: None,
                 }),
             },
         ],
@@ -2627,6 +2687,7 @@ async fn test_web_ui_upload_in_subfolder_does_not_multiply_root_folders_and_dele
                 parents: Some(vec!["root".to_string()]),
                 modified_time: None,
                 app_properties: None,
+                web_view_link: None,
             }),
         }],
         next_page_token: None,

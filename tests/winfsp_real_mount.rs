@@ -299,7 +299,7 @@ async fn test_winfsp_real_kernel_mount() {
         routing_table: Arc::clone(&routing_table),
         placement_engine: Arc::clone(&placement),
         session: Arc::clone(&session),
-        client: Arc::clone(&client),
+        client: Arc::clone(&client).into(),
         sync_engine: Arc::clone(&sync_engine),
         notifier: Arc::clone(&notifier) as Arc<dyn ucloud_fs::vfs::notify::ShellNotifier>,
         prompter: Arc::clone(&prompter) as Arc<dyn ucloud_fs::vfs::prompt::ChunkPrompter>,

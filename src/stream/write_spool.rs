@@ -1,10 +1,11 @@
 use std::sync::Arc;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info};
 
 use crate::error::VfsError;
-use crate::network::client::{ChunkUploadResult, GoogleDriveClient};
+use crate::network::client::ChunkUploadResult;
+use crate::network::provider::ProviderClient;
 use crate::stream::backpressure::{MemoryBackpressureValve, MemoryReservation};
 
 /// Google Drive Resumable Upload byte alignment requirement: 256 KB.
@@ -28,10 +29,10 @@ pub struct CommitWriteResult {
 /// within the staging window, and flushes 256 KB-aligned slices to Google Drive with zero persistent disk cache.
 pub struct EphemeralWriteHandle {
     fh: u64,
-    client: Arc<GoogleDriveClient>,
+    client: ProviderClient,
     account_id: String,
     session_uri: String,
-    accumulator: Vec<u8>,
+    accumulator: BytesMut,
     flushed_bytes: u64,
     total_declared_size: Option<u64>,
     sha256_hasher: Sha256,
@@ -45,7 +46,7 @@ impl EphemeralWriteHandle {
     /// Creates a new `EphemeralWriteHandle` bound to OS handle `fh` with 8 MB bounded staging buffer.
     pub fn new(
         fh: u64,
-        client: Arc<GoogleDriveClient>,
+        client: impl Into<ProviderClient>,
         account_id: String,
         session_uri: String,
         valve: &Arc<MemoryBackpressureValve>,
@@ -63,7 +64,7 @@ impl EphemeralWriteHandle {
     /// Creates an `EphemeralWriteHandle` with custom flush threshold.
     pub fn with_threshold(
         fh: u64,
-        client: Arc<GoogleDriveClient>,
+        client: impl Into<ProviderClient>,
         account_id: String,
         session_uri: String,
         valve: &Arc<MemoryBackpressureValve>,
@@ -75,10 +76,10 @@ impl EphemeralWriteHandle {
 
         Ok(Self {
             fh,
-            client,
+            client: client.into(),
             account_id,
             session_uri,
-            accumulator: Vec::with_capacity(flush_threshold),
+            accumulator: BytesMut::with_capacity(flush_threshold),
             flushed_bytes: 0,
             total_declared_size: None,
             sha256_hasher: Sha256::new(),
@@ -143,8 +144,7 @@ impl EphemeralWriteHandle {
             return Ok(());
         }
 
-        let slice_to_flush = &self.accumulator[..aligned_len];
-        self.sha256_hasher.update(slice_to_flush);
+        self.sha256_hasher.update(&self.accumulator[..aligned_len]);
 
         let start_byte = self.flushed_bytes;
         let end_byte = start_byte + aligned_len as u64 - 1;
@@ -157,7 +157,9 @@ impl EphemeralWriteHandle {
             "Flushing 256 KB-aligned chunk to Google Drive Resumable URI"
         );
 
-        let chunk_bytes = Bytes::copy_from_slice(slice_to_flush);
+        let chunk_bytes = self.accumulator.split_to(aligned_len).freeze();
+        // Send `*` for total_size during intermediate flushes so OS allocation_size changes
+        // before close never conflict with commit()'s final total_bytes.
         let res = self
             .client
             .upload_resumable_chunk_opt(
@@ -166,23 +168,18 @@ impl EphemeralWriteHandle {
                 chunk_bytes,
                 start_byte,
                 end_byte,
-                self.total_declared_size,
+                None,
             )
             .await?;
 
         match res {
             ChunkUploadResult::Incomplete { .. } => {
                 self.flushed_bytes += aligned_len as u64;
-                // Zeroize evicted slice before draining to ensure zero residual data in heap
-                self.accumulator[..aligned_len].fill(0);
-                self.accumulator.drain(..aligned_len);
                 Ok(())
             }
             ChunkUploadResult::Complete { file_id } => {
                 self.committed_file_id = Some(file_id);
                 self.flushed_bytes += aligned_len as u64;
-                self.accumulator[..aligned_len].fill(0);
-                self.accumulator.drain(..aligned_len);
                 Ok(())
             }
         }
@@ -201,9 +198,15 @@ impl EphemeralWriteHandle {
         let rem_len = self.accumulator.len();
         let total_bytes = self.flushed_bytes + rem_len as u64;
 
-        let file_id = if rem_len > 0 || (total_bytes == 0 && self.committed_file_id.is_none()) {
-            self.sha256_hasher.update(&self.accumulator);
-
+        let file_id = if let Some(fid) = self.committed_file_id.take().filter(|_| rem_len == 0) {
+            fid
+        } else {
+            let chunk = if rem_len > 0 {
+                self.sha256_hasher.update(&self.accumulator);
+                Bytes::copy_from_slice(&self.accumulator)
+            } else {
+                Bytes::new()
+            };
             let start_byte = self.flushed_bytes;
             let end_byte = total_bytes.saturating_sub(1);
 
@@ -212,23 +215,21 @@ impl EphemeralWriteHandle {
                 start_byte,
                 end_byte,
                 total_bytes,
-                "Flushing final bytes to Google Drive"
+                "Finalizing resumable upload to Google Drive"
             );
 
-            let final_bytes = Bytes::copy_from_slice(&self.accumulator);
-            let res = self
+            match self
                 .client
                 .upload_resumable_chunk_opt(
                     &self.account_id,
                     &self.session_uri,
-                    final_bytes,
+                    chunk,
                     start_byte,
                     end_byte,
                     Some(total_bytes),
                 )
-                .await?;
-
-            match res {
+                .await?
+            {
                 ChunkUploadResult::Complete { file_id } => file_id,
                 ChunkUploadResult::Incomplete { .. } => {
                     return Err(VfsError::InternalFault(
@@ -236,10 +237,6 @@ impl EphemeralWriteHandle {
                     ));
                 }
             }
-        } else if let Some(fid) = self.committed_file_id.take() {
-            fid
-        } else {
-            "completed_empty".to_string()
         };
 
         let sha256_hex = format!("{:x}", self.sha256_hasher.clone().finalize());
@@ -247,7 +244,7 @@ impl EphemeralWriteHandle {
         // Zeroize and drop accumulator RAM immediately
         self.accumulator.fill(0);
         self.accumulator.clear();
-        self.accumulator.shrink_to_fit();
+        self.accumulator = BytesMut::new();
 
         // Release RAM reservation back to valve
         self.reservation = None;
@@ -311,7 +308,7 @@ impl Drop for EphemeralWriteHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::client::BackoffConfig;
+    use crate::network::client::{BackoffConfig, GoogleDriveClient};
     use crate::network::limiter::MultiTierLimiter;
 
     #[tokio::test]

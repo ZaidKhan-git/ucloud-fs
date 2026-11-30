@@ -102,6 +102,62 @@ pub struct GoogleFileMetadata {
     pub trashed: Option<bool>,
     #[serde(default)]
     pub app_properties: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub web_view_link: Option<String>,
+}
+
+/// Parses an RFC 3339 timestamp (e.g. `2026-11-27T10:15:30.123Z` or `+00:00`) to Unix epoch seconds.
+/// Returns `0` if missing or malformed.
+#[must_use]
+pub fn parse_rfc3339_unix(ts: Option<&str>) -> u64 {
+    let Some(s) = ts.map(str::trim) else {
+        return 0;
+    };
+    let bytes = s.as_bytes();
+    // Minimum "YYYY-MM-DDTHH:MM:SS"
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b't') || bytes[13] != b':' || bytes[16] != b':' {
+        return 0;
+    }
+    let Ok(year) = s[0..4].parse::<i64>() else { return 0 };
+    let Ok(month) = s[5..7].parse::<i64>() else { return 0 };
+    let Ok(day) = s[8..10].parse::<i64>() else { return 0 };
+    let Ok(hour) = s[11..13].parse::<i64>() else { return 0 };
+    let Ok(min) = s[14..16].parse::<i64>() else { return 0 };
+    let Ok(sec) = s[17..19].parse::<i64>() else { return 0 };
+
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return 0;
+    }
+
+    // Howard Hinnant's civil-to-days algorithm (epoch 1970-01-01)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let mut total_secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
+
+    // Parse optional timezone offset (+HH:MM / -HH:MM) after fractional seconds
+    let rest = &s[19..];
+    if let Some(tz_pos) = rest.find(['+', '-', 'Z', 'z']) {
+        let tz = &rest[tz_pos..];
+        if (tz.starts_with('+') || tz.starts_with('-'))
+            && tz.len() >= 6
+            && &tz[3..4] == ":"
+            && let (Ok(oh), Ok(om)) = (tz[1..3].parse::<i64>(), tz[4..6].parse::<i64>())
+        {
+            let offset_secs = oh * 3_600 + om * 60;
+            if tz.starts_with('+') {
+                total_secs -= offset_secs;
+            } else {
+                total_secs += offset_secs;
+            }
+        }
+    }
+
+    u64::try_from(total_secs).unwrap_or(0)
 }
 
 /// Google Drive `changes.list` response model for delta sync.
@@ -402,7 +458,7 @@ impl GoogleDriveClient {
         page_token: Option<&str>,
         page_size: u32,
     ) -> Result<GoogleFileList, VfsError> {
-        let fields = "nextPageToken,files(id,name,mimeType,size,modifiedTime,parents,trashed,appProperties)";
+        let fields = "nextPageToken,files(id,name,mimeType,size,modifiedTime,parents,trashed,appProperties,webViewLink)";
         let mut url = format!(
             "{}/drive/v3/files?pageSize={page_size}&fields={fields}&q=trashed=false",
             self.base_url
@@ -440,7 +496,7 @@ impl GoogleDriveClient {
         access_token: &str,
         page_token: &str,
     ) -> Result<GoogleChangesList, VfsError> {
-        let fields = "newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,mimeType,size,trashed,parents,modifiedTime,appProperties))";
+        let fields = "newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,mimeType,size,trashed,parents,modifiedTime,appProperties,webViewLink))";
         let url = format!(
             "{}/drive/v3/changes?pageToken={page_token}&includeItemsFromAllDrives=false&fields={fields}",
             self.base_url
@@ -473,7 +529,7 @@ impl GoogleDriveClient {
         access_token: &str,
         file_id: &str,
     ) -> Result<GoogleFileMetadata, VfsError> {
-        let fields = "id,name,mimeType,size,modifiedTime,parents,trashed,appProperties";
+        let fields = "id,name,mimeType,size,modifiedTime,parents,trashed,appProperties,webViewLink";
         let url = format!(
             "{}/drive/v3/files/{}?fields={fields}",
             self.base_url, file_id
@@ -710,11 +766,12 @@ impl GoogleDriveClient {
         end_byte: u64,
         total_size: Option<u64>,
     ) -> Result<ChunkUploadResult, VfsError> {
-        let total_str = match total_size {
-            Some(tot) => tot.to_string(),
-            None => "*".to_string(),
+        let total_str = total_size.map_or_else(|| "*".to_string(), |tot| tot.to_string());
+        let content_range = if chunk.is_empty() {
+            format!("bytes */{total_str}")
+        } else {
+            format!("bytes {start_byte}-{end_byte}/{total_str}")
         };
-        let content_range = format!("bytes {start_byte}-{end_byte}/{total_str}");
         let session_url = session_uri.to_string();
 
         let resp = self
@@ -1082,5 +1139,14 @@ mod tests {
                 file_id: "new_file_id_xyz".to_string()
             }
         );
+    }
+
+    #[test]
+    fn test_parse_rfc3339_unix() {
+        assert_eq!(parse_rfc3339_unix(Some("1970-01-01T00:00:00Z")), 0);
+        assert_eq!(parse_rfc3339_unix(Some("2026-11-27T10:30:00.500Z")), 1_795_775_400);
+        assert_eq!(parse_rfc3339_unix(Some("2026-11-27T16:00:00+05:30")), 1_795_775_400);
+        assert_eq!(parse_rfc3339_unix(Some("not-a-timestamp")), 0);
+        assert_eq!(parse_rfc3339_unix(None), 0);
     }
 }

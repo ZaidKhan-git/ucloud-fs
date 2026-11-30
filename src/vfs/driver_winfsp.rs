@@ -8,6 +8,7 @@ use crate::vfs::driver::{
     DirEntry, FileInfo, UcloudFsDriver, VolumeInfo, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_NORMAL,
 };
+use crate::vfs::notify::{ShellNotifier, WindowsShellNotifier};
 
 // Windows NTSTATUS Codes
 pub const STATUS_SUCCESS: i32 = 0x0000_0000;
@@ -16,6 +17,7 @@ pub const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001_u32 as i32;
 pub const STATUS_END_OF_FILE: i32 = 0xC000_0011_u32 as i32;
 pub const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
 pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
+pub const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
 pub const STATUS_DIRECTORY_NOT_EMPTY: i32 = 0xC000_0101_u32 as i32;
 
 pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
@@ -376,6 +378,9 @@ fn vfs_error_to_ntstatus(err: &VfsError) -> i32 {
         VfsError::InternalFault(msg) if msg.contains("Directory not empty") => {
             STATUS_DIRECTORY_NOT_EMPTY
         }
+        VfsError::InternalFault(msg) if msg.contains("Target already exists") => {
+            STATUS_OBJECT_NAME_COLLISION
+        }
         VfsError::AlternateDataStreamIgnored(_) => STATUS_OBJECT_NAME_NOT_FOUND,
         _ => err.to_ntstatus(),
     }
@@ -625,8 +630,11 @@ unsafe extern "system" fn create_cb(
         } else {
             match mount_ctx.driver.create(&path) {
                 Ok(fh) => {
-                    if allocation_size > 0 {
-                        let _ = mount_ctx.driver.set_file_size(fh, allocation_size);
+                    if allocation_size > 0
+                        && let Err(e) = mount_ctx.driver.set_file_size(fh, allocation_size)
+                    {
+                        let _ = mount_ctx.driver.close(fh);
+                        return vfs_error_to_ntstatus(&e);
                     }
                     fh
                 }
@@ -717,11 +725,8 @@ unsafe extern "system" fn overwrite_cb(
         let mount_ctx = &*((*fs).user_context as *const MountContext);
         let ctx = &*(file_context as *const WinFspFileContext);
 
-        if let Err(e) = mount_ctx.driver.set_file_size(ctx.fh, 0) {
+        if let Err(e) = mount_ctx.driver.overwrite(ctx.fh, allocation_size) {
             return vfs_error_to_ntstatus(&e);
-        }
-        if allocation_size > 0 {
-            let _ = mount_ctx.driver.set_file_size(ctx.fh, allocation_size);
         }
 
         if !file_info.is_null() {
@@ -820,7 +825,7 @@ unsafe extern "system" fn write_cb(
     buffer: *const c_void,
     offset: u64,
     length: u32,
-    _write_to_end_of_file: u8,
+    write_to_end_of_file: u8,
     _constrained_io: u8,
     p_bytes_transferred: *mut u32,
     file_info: *mut FspFsctlFileInfo,
@@ -839,7 +844,10 @@ unsafe extern "system" fn write_cb(
         let ctx = &*(file_context as *const WinFspFileContext);
 
         let src = std::slice::from_raw_parts(buffer as *const u8, length as usize);
-        match mount_ctx.driver.write(ctx.fh, offset, src) {
+        match mount_ctx
+            .driver
+            .write_at_eof_or_offset(ctx.fh, offset, write_to_end_of_file != 0, src)
+        {
             Ok(bytes) => {
                 *p_bytes_transferred = bytes as u32;
                 if !file_info.is_null() {
@@ -1052,7 +1060,7 @@ unsafe extern "system" fn rename_cb(
     file_context: *mut c_void,
     file_name: *const u16,
     new_file_name: *const u16,
-    _replace_if_exists: u8,
+    replace_if_exists: u8,
 ) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         if fs.is_null() || (*fs).user_context.is_null() || file_context.is_null() {
@@ -1070,7 +1078,10 @@ unsafe extern "system" fn rename_cb(
             None => return STATUS_OBJECT_NAME_NOT_FOUND,
         };
 
-        if let Err(e) = mount_ctx.driver.rename(&old_path, &new_path) {
+        if let Err(e) = mount_ctx
+            .driver
+            .rename_with_replace(&old_path, &new_path, replace_if_exists != 0)
+        {
             return vfs_error_to_ntstatus(&e);
         }
 
@@ -1339,12 +1350,34 @@ pub struct WinFspMountGuard {
 unsafe impl Send for WinFspMountGuard {}
 unsafe impl Sync for WinFspMountGuard {}
 
+/// Normalizes bare Windows drive letters (`"X"`, `"x"`, `"X:\"`) to `"X:"` for WinFsp.
+/// Directory mount paths (e.g. `"C:\mnt\ucloud"`) are preserved without trailing slashes.
+#[must_use]
+pub fn normalize_mount_point(mount_point: &str) -> String {
+    let trimmed = mount_point.trim().trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    if !bytes.is_empty()
+        && bytes[0].is_ascii_alphabetic()
+        && (bytes.len() == 1 || (bytes.len() == 2 && bytes[1] == b':'))
+    {
+        format!("{}:", (bytes[0] as char).to_ascii_uppercase())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_drive_letter_mount(mount_point: &str) -> bool {
+    let bytes = mount_point.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 impl WinFspMountGuard {
     /// Mounts the ucloud-fs VFS driver to the specified Windows drive letter.
     pub fn mount(
         driver: Arc<UcloudFsDriver>,
-        options: WinFspMountOptions,
+        mut options: WinFspMountOptions,
     ) -> Result<Self, VfsError> {
+        options.mount_point = normalize_mount_point(&options.mount_point);
         info!(
             mount_point = %options.mount_point,
             label = %options.volume_label,
@@ -1553,6 +1586,10 @@ impl WinFspMountGuard {
 
         info!(mount_point = %options.mount_point, "WinFsp Native Dispatcher started successfully");
 
+        if is_drive_letter_mount(&options.mount_point) {
+            WindowsShellNotifier::new(&options.mount_point).notify_drive_added();
+        }
+
         Ok(Self {
             driver,
             options,
@@ -1592,6 +1629,9 @@ impl WinFspMountGuard {
                 }
             }
             self.driver.unmount()?;
+            if is_drive_letter_mount(&self.options.mount_point) {
+                WindowsShellNotifier::new(&self.options.mount_point).notify_drive_removed();
+            }
         }
         Ok(())
     }
@@ -1614,5 +1654,18 @@ impl Drop for WinFspMountGuard {
         if let Err(e) = self.unmount() {
             warn!(error = %e, "Error occurred during WinFsp drop unmount");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_mount_point;
+
+    #[test]
+    fn test_normalize_mount_point() {
+        assert_eq!(normalize_mount_point("X"), "X:");
+        assert_eq!(normalize_mount_point("x:"), "X:");
+        assert_eq!(normalize_mount_point("x:\\"), "X:");
+        assert_eq!(normalize_mount_point("C:\\mnt\\ucloud\\"), "C:\\mnt\\ucloud");
     }
 }

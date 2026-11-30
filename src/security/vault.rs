@@ -1,4 +1,5 @@
 use crate::error::VfsError;
+use crate::network::provider::ProviderKind;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -55,7 +56,7 @@ impl Drop for MemoryLockGuard {
 
 /// Secure container for a linked Google account's OAuth credentials.
 /// Implements `Zeroize` and `ZeroizeOnDrop` so tokens are cleared to 0x00 upon leaving scope.
-#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
 pub struct AccountCredentials {
     pub account_id: String,
     pub refresh_token: String,
@@ -65,6 +66,25 @@ pub struct AccountCredentials {
     pub client_id: Option<String>,
     #[serde(default)]
     pub client_secret: Option<String>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub provider: ProviderKind,
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
+    #[serde(default)]
+    pub s3_region: Option<String>,
+    #[serde(default)]
+    pub s3_bucket: Option<String>,
+    #[serde(default)]
+    pub s3_prefix: Option<String>,
+    #[serde(default)]
+    pub s3_quota_bytes: Option<u64>,
+    #[serde(default)]
+    pub s3_force_path_style: bool,
+    #[serde(default)]
+    pub s3_access_key_id: Option<String>,
+    #[serde(default)]
+    pub s3_secret_access_key: Option<String>,
 }
 
 impl fmt::Debug for AccountCredentials {
@@ -76,6 +96,9 @@ impl fmt::Debug for AccountCredentials {
             .field("expires_at_unix", &self.expires_at_unix)
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
+            .field("provider", &self.provider)
+            .field("s3_bucket", &self.s3_bucket)
+            .field("s3_secret_access_key", &"[REDACTED]")
             .finish()
     }
 }
@@ -216,6 +239,113 @@ pub fn decrypt_credentials(
     Ok(credentials)
 }
 
+/// Protects raw bytes using Windows DPAPI (`CryptProtectData`) bound to the current user.
+#[cfg(windows)]
+pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, VfsError> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(plaintext.len())
+            .map_err(|_| VfsError::InternalFault("DPAPI payload too large".to_string()))?,
+        pbData: plaintext.as_ptr().cast_mut(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+
+    // SAFETY: `in_blob` points to valid `plaintext` bytes for the duration of `CryptProtectData`.
+    // On success, Windows allocates `out_blob.pbData` with LocalAlloc, which we free with `LocalFree`.
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err(VfsError::PermissionDenied(
+            "Windows DPAPI CryptProtectData failed".to_string(),
+        ));
+    }
+
+    let protected = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let vec = slice.to_vec();
+        windows_sys::Win32::Foundation::LocalFree(out_blob.pbData.cast());
+        vec
+    };
+
+    Ok(protected)
+}
+
+/// Unprotects bytes previously sealed by Windows DPAPI (`CryptUnprotectData`).
+#[cfg(windows)]
+pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, VfsError> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(ciphertext.len())
+            .map_err(|_| VfsError::PermissionDenied("DPAPI payload too large".to_string()))?,
+        pbData: ciphertext.as_ptr().cast_mut(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+
+    // SAFETY: `in_blob` points to `ciphertext` for the duration of `CryptUnprotectData`.
+    // On success, we zeroize `out_blob.pbData` before calling `LocalFree`.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err(VfsError::PermissionDenied(
+            "Windows DPAPI CryptUnprotectData failed".to_string(),
+        ));
+    }
+
+    let plaintext = unsafe {
+        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+        let vec = slice.to_vec();
+        slice.zeroize();
+        windows_sys::Win32::Foundation::LocalFree(out_blob.pbData.cast());
+        vec
+    };
+
+    Ok(plaintext)
+}
+
+#[cfg(not(windows))]
+pub fn dpapi_protect(_plaintext: &[u8]) -> Result<Vec<u8>, VfsError> {
+    Err(VfsError::PermissionDenied(
+        "DPAPI is only supported on Windows; set UCLOUD_PASSPHRASE".to_string(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn dpapi_unprotect(_ciphertext: &[u8]) -> Result<Vec<u8>, VfsError> {
+    Err(VfsError::PermissionDenied(
+        "DPAPI is only supported on Windows; set UCLOUD_PASSPHRASE".to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +360,15 @@ mod tests {
                 expires_at_unix: 1800000000,
                 client_id: None,
                 client_secret: None,
+                provider: ProviderKind::GoogleDrive,
+                s3_endpoint: None,
+                s3_region: None,
+                s3_bucket: None,
+                s3_prefix: None,
+                s3_quota_bytes: None,
+                s3_force_path_style: false,
+                s3_access_key_id: None,
+                s3_secret_access_key: None,
             },
             AccountCredentials {
                 account_id: "user2@gmail.com".to_string(),
@@ -238,6 +377,15 @@ mod tests {
                 expires_at_unix: 1800000000,
                 client_id: None,
                 client_secret: None,
+                provider: ProviderKind::GoogleDrive,
+                s3_endpoint: None,
+                s3_region: None,
+                s3_bucket: None,
+                s3_prefix: None,
+                s3_quota_bytes: None,
+                s3_force_path_style: false,
+                s3_access_key_id: None,
+                s3_secret_access_key: None,
             },
         ];
 
@@ -260,6 +408,15 @@ mod tests {
             expires_at_unix: 100,
             client_id: None,
             client_secret: None,
+            provider: ProviderKind::GoogleDrive,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_bucket: None,
+            s3_prefix: None,
+            s3_quota_bytes: None,
+            s3_force_path_style: false,
+            s3_access_key_id: None,
+            s3_secret_access_key: None,
         }];
         let params = KeyDerivationParams::fast_test();
 
@@ -267,6 +424,13 @@ mod tests {
         let result = decrypt_credentials(&encrypted, "wrong_passphrase", params);
 
         assert!(matches!(result, Err(VfsError::PermissionDenied(_))));
+    }
+
+    #[test]
+    fn test_legacy_credentials_default_to_google_drive() {
+        let legacy_json = r#"{"account_id":"u@gmail.com","refresh_token":"r","access_token":"a","expires_at_unix":1}"#;
+        let parsed: AccountCredentials = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.provider, ProviderKind::GoogleDrive);
     }
 
     #[test]
@@ -278,6 +442,15 @@ mod tests {
             expires_at_unix: 5000,
             client_id: None,
             client_secret: None,
+            provider: ProviderKind::GoogleDrive,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_bucket: None,
+            s3_prefix: None,
+            s3_quota_bytes: None,
+            s3_force_path_style: false,
+            s3_access_key_id: None,
+            s3_secret_access_key: None,
         }];
         let passphrase = "fuzz_master_password";
         let params = KeyDerivationParams::fast_test();
@@ -295,5 +468,20 @@ mod tests {
             let res = decrypt_credentials(&tampered, passphrase, params);
             assert!(res.is_err(), "Tampered ciphertext must never decrypt successfully");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_dpapi_roundtrip_and_tamper() {
+        let secret = b"dpapi_oauth_refresh_token_payload";
+        let sealed = dpapi_protect(secret).expect("DPAPI protect should succeed on Windows");
+        assert_ne!(&sealed, secret);
+        let unsealed = dpapi_unprotect(&sealed).expect("DPAPI unprotect should succeed");
+        assert_eq!(unsealed, secret);
+
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(dpapi_unprotect(&tampered).is_err());
     }
 }

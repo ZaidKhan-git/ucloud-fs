@@ -1,4 +1,5 @@
 use crate::error::VfsError;
+use crate::network::provider::ProviderKind;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
@@ -8,9 +9,37 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const DEFAULT_GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 pub const DEFAULT_GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+pub const DEFAULT_ONEDRIVE_TOKEN_ENDPOINT: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+pub const DEFAULT_ONEDRIVE_AUTH_ENDPOINT: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+pub const DEFAULT_DROPBOX_TOKEN_ENDPOINT: &str = "https://api.dropboxapi.com/oauth2/token";
+pub const DEFAULT_DROPBOX_AUTH_ENDPOINT: &str = "https://www.dropbox.com/oauth2/authorize";
+
+/// Returns `(auth_endpoint, token_endpoint, scope)` for a given cloud provider.
+#[must_use]
+pub fn provider_oauth_endpoints(provider: ProviderKind) -> (&'static str, &'static str, &'static str) {
+    match provider {
+        ProviderKind::GoogleDrive => (
+            DEFAULT_GOOGLE_AUTH_ENDPOINT,
+            DEFAULT_GOOGLE_TOKEN_ENDPOINT,
+            "https://www.googleapis.com/auth/drive",
+        ),
+        ProviderKind::OneDrive => (
+            DEFAULT_ONEDRIVE_AUTH_ENDPOINT,
+            DEFAULT_ONEDRIVE_TOKEN_ENDPOINT,
+            "Files.ReadWrite.All User.Read offline_access",
+        ),
+        ProviderKind::Dropbox => (
+            DEFAULT_DROPBOX_AUTH_ENDPOINT,
+            DEFAULT_DROPBOX_TOKEN_ENDPOINT,
+            "files.metadata.read files.content.read files.content.write account_info.read",
+        ),
+        ProviderKind::S3 => ("", "", ""),
+    }
+}
 
 /// PKCE code verifier and S256 challenge.
 #[derive(Clone)]
@@ -76,6 +105,36 @@ impl std::fmt::Debug for OAuthTokenResponse {
             .field("token_type", &self.token_type)
             .finish()
     }
+}
+
+/// Minimal HTML escaping for loopback browser error responses.
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Percent-encodes a URL query parameter value (RFC 3986 unreserved characters kept raw).
+#[must_use]
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Percent-decodes a URL query parameter string.
@@ -154,8 +213,9 @@ pub async fn capture_loopback_code(
             }
 
             if let Some(err_msg) = oauth_err {
+                let safe_err = escape_html(&err_msg);
                 let resp = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n<h3>Authentication Error: {err_msg}</h3>"
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n<h3>Authentication Error: {safe_err}</h3>"
                 );
                 let _ = socket.write_all(resp.as_bytes()).await;
                 return Err(VfsError::PermissionDenied(format!("Google OAuth error: {err_msg}")));
@@ -205,14 +265,16 @@ pub async fn exchange_code_for_tokens(
     code_verifier: &str,
     redirect_uri: &str,
 ) -> Result<OAuthTokenResponse, VfsError> {
-    let params = [
+    let mut params = vec![
         ("client_id", client_id),
-        ("client_secret", client_secret),
         ("code", code),
         ("code_verifier", code_verifier),
         ("grant_type", "authorization_code"),
         ("redirect_uri", redirect_uri),
     ];
+    if !client_secret.is_empty() {
+        params.push(("client_secret", client_secret));
+    }
 
     let response = client
         .post(token_url)
@@ -243,12 +305,14 @@ pub async fn refresh_access_token(
     client_secret: &str,
     refresh_token: &str,
 ) -> Result<OAuthTokenResponse, VfsError> {
-    let params = [
+    let mut params = vec![
         ("client_id", client_id),
-        ("client_secret", client_secret),
         ("refresh_token", refresh_token),
         ("grant_type", "refresh_token"),
     ];
+    if !client_secret.is_empty() {
+        params.push(("client_secret", client_secret));
+    }
 
     let response = client
         .post(token_url)
@@ -277,12 +341,13 @@ use crate::security::vault::AccountCredentials;
 pub struct AccountTokenManager {
     pub account_id: String,
     pub client_id: String,
-    pub client_secret: String,
+    pub client_secret: Zeroizing<String>,
     pub token_url: String,
     pub client: reqwest::Client,
     tokens: RwLock<TokenState>,
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct TokenState {
     refresh_token: String,
     access_token: String,
@@ -302,7 +367,7 @@ impl AccountTokenManager {
         Self {
             account_id,
             client_id,
-            client_secret,
+            client_secret: Zeroizing::new(client_secret),
             token_url,
             client,
             tokens: RwLock::new(TokenState {
@@ -332,8 +397,13 @@ impl AccountTokenManager {
         // 2. Slow path: acquire exclusive write lock to prevent thundering herd
         let mut write_guard = self.tokens.write().await;
 
+        let now_after_lock = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| VfsError::InternalFault("System clock before Unix Epoch".to_string()))?
+            .as_secs();
+
         // Double-check: another task might have completed the refresh while we waited
-        if write_guard.expires_at_unix > (now + 300) {
+        if write_guard.expires_at_unix > (now_after_lock + 300) {
             return Ok(write_guard.access_token.clone());
         }
 
@@ -346,13 +416,100 @@ impl AccountTokenManager {
         )
         .await?;
 
+        let refreshed_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| VfsError::InternalFault("System clock before Unix Epoch".to_string()))?
+            .as_secs();
+
+        write_guard.access_token.zeroize();
         write_guard.access_token = resp.access_token.clone();
-        write_guard.expires_at_unix = now + resp.expires_in;
+        write_guard.expires_at_unix = refreshed_at + resp.expires_in;
 
         if let Some(new_refresh) = resp.refresh_token {
+            write_guard.refresh_token.zeroize();
             write_guard.refresh_token = new_refresh;
         }
 
         Ok(resp.access_token)
+    }
+}
+
+/// Loads `UCLOUD_GOOGLE_CLIENT_ID` and `UCLOUD_GOOGLE_CLIENT_SECRET` from process
+/// environment variables, falling back to a local `.env` file in the working
+/// directory or next to the executable.
+pub fn load_google_oauth_from_env() -> Option<(String, String)> {
+    let mut id = std::env::var("UCLOUD_GOOGLE_CLIENT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut secret = std::env::var("UCLOUD_GOOGLE_CLIENT_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if id.is_none() || secret.is_none() {
+        let mut candidates = vec![std::path::PathBuf::from(".env")];
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join(".env"));
+        }
+        for path in candidates {
+            if let Ok(contents) = std::fs::read_to_string(&path) {
+                let (parsed_id, parsed_secret) = parse_google_oauth_dotenv(&contents);
+                if id.is_none() {
+                    id = parsed_id;
+                }
+                if secret.is_none() {
+                    secret = parsed_secret;
+                }
+                if id.is_some() && secret.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    match (id, secret) {
+        (Some(i), Some(s)) => Some((i, s)),
+        _ => None,
+    }
+}
+
+fn parse_google_oauth_dotenv(contents: &str) -> (Option<String>, Option<String>) {
+    let mut id = None;
+    let mut secret = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key == "UCLOUD_GOOGLE_CLIENT_ID" {
+            id = Some(val.to_string());
+        } else if key == "UCLOUD_GOOGLE_CLIENT_SECRET" {
+            secret = Some(val.to_string());
+        }
+    }
+    (id, secret)
+}
+
+#[cfg(test)]
+mod dotenv_tests {
+    use super::parse_google_oauth_dotenv;
+
+    #[test]
+    fn test_parse_google_oauth_dotenv() {
+        let sample = "# comment\nUCLOUD_GOOGLE_CLIENT_ID=\"id-123\"\nUCLOUD_GOOGLE_CLIENT_SECRET='sec-456'\n";
+        let (id, sec) = parse_google_oauth_dotenv(sample);
+        assert_eq!(id.as_deref(), Some("id-123"));
+        assert_eq!(sec.as_deref(), Some("sec-456"));
     }
 }

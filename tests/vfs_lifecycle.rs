@@ -287,6 +287,7 @@ async fn test_vfs_full_lifecycle_stress() {
     // Single files <= 20 MB fit in single accounts.
     // 40 MB files exceed single account (35 MB) -> triggers Tier 2 multi-account chunking!
     let placement = Arc::new(PlacementEngine::new());
+    placement.set_striping_enabled(true);
     placement.register_account("acc_1", 100 * 1024 * 1024, 20 * 1024 * 1024);
     placement.register_account("acc_2", 100 * 1024 * 1024, 20 * 1024 * 1024);
     placement.register_account("acc_3", 100 * 1024 * 1024, 20 * 1024 * 1024);
@@ -309,7 +310,7 @@ async fn test_vfs_full_lifecycle_stress() {
         routing_table: Arc::clone(&routing_table),
         placement_engine: Arc::clone(&placement),
         session: Arc::clone(&session),
-        client: Arc::clone(&client),
+        client: Arc::clone(&client).into(),
         sync_engine: Arc::clone(&sync_engine),
         notifier: Arc::clone(&notifier) as Arc<dyn ucloud_fs::vfs::notify::ShellNotifier>,
         prompter: Arc::clone(&prompter) as Arc<dyn ucloud_fs::vfs::prompt::ChunkPrompter>,
@@ -670,6 +671,7 @@ async fn test_concurrent_overlapped_reads_zero_mutex_contention() {
 
     let routing_table = Arc::new(InMemoryRoutingTable::new());
     let placement = Arc::new(PlacementEngine::new());
+    placement.set_striping_enabled(true);
     placement.register_account("acc_1", 100 * 1024 * 1024, 20 * 1024 * 1024);
 
     let session = Arc::new(SessionController::new());
@@ -689,7 +691,7 @@ async fn test_concurrent_overlapped_reads_zero_mutex_contention() {
         routing_table: Arc::clone(&routing_table),
         placement_engine: Arc::clone(&placement),
         session: Arc::clone(&session),
-        client: Arc::clone(&client),
+        client: Arc::clone(&client).into(),
         sync_engine: Arc::clone(&sync_engine),
         notifier: Arc::clone(&notifier) as Arc<dyn ucloud_fs::vfs::notify::ShellNotifier>,
         prompter: Arc::clone(&prompter) as Arc<dyn ucloud_fs::vfs::prompt::ChunkPrompter>,
@@ -796,6 +798,7 @@ async fn test_concurrent_overlapped_reads_zero_mutex_contention() {
 async fn test_configurable_and_dynamic_volume_label() {
     let routing_table = Arc::new(InMemoryRoutingTable::new());
     let placement = Arc::new(PlacementEngine::new());
+    placement.set_striping_enabled(true);
     let session = Arc::new(SessionController::new());
     let limiter = Arc::new(MultiTierLimiter::new());
     let client = Arc::new(GoogleDriveClient::new(limiter).unwrap());
@@ -815,7 +818,7 @@ async fn test_configurable_and_dynamic_volume_label() {
         routing_table: Arc::clone(&routing_table),
         placement_engine: Arc::clone(&placement),
         session: Arc::clone(&session),
-        client: Arc::clone(&client),
+        client: Arc::clone(&client).into(),
         sync_engine: Arc::clone(&sync_engine),
         notifier: Arc::clone(&notifier) as Arc<dyn ucloud_fs::vfs::notify::ShellNotifier>,
         prompter: Arc::clone(&prompter) as Arc<dyn ucloud_fs::vfs::prompt::ChunkPrompter>,
@@ -840,7 +843,7 @@ async fn test_configurable_and_dynamic_volume_label() {
         routing_table: Arc::clone(&routing_table),
         placement_engine: Arc::clone(&placement),
         session: Arc::clone(&session),
-        client: Arc::clone(&client),
+        client: Arc::clone(&client).into(),
         sync_engine: Arc::clone(&sync_engine),
         notifier: Arc::clone(&notifier) as Arc<dyn ucloud_fs::vfs::notify::ShellNotifier>,
         prompter: Arc::clone(&prompter) as Arc<dyn ucloud_fs::vfs::prompt::ChunkPrompter>,

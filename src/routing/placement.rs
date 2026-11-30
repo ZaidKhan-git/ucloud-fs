@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -7,10 +7,19 @@ use tracing::{debug, info, warn};
 use crate::error::VfsError;
 use crate::vfs::prompt::ChunkPrompter;
 
-/// Exactly 16 MB (16,777,216 bytes = 64 * 256 KB), matching Google Resumable Upload multiples.
-pub const CHUNK_SIZE: u64 = 16 * 1024 * 1024;
+/// Exactly 20 MiB (20,971,520 bytes), the LCM of Google (256 KiB), OneDrive (320 KiB), and Dropbox (4 MiB).
+pub const CHUNK_SIZE: u64 = 20 * 1024 * 1024;
 /// Safety margin required per account before routing writes (16 MB).
 pub const SAFETY_MARGIN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Upload routing policy across pooled accounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum RoutingMode {
+    #[default]
+    MostAvailable,
+    RoundRobin,
+    CustomPriority,
+}
 
 /// In-memory quota accounting tracking remote usage and local in-flight reservations.
 #[derive(Debug)]
@@ -19,6 +28,7 @@ pub struct AccountQuota {
     pub limit_bytes: u64,
     pub used_bytes: Arc<AtomicU64>,
     pub reserved_in_flight_bytes: Arc<AtomicU64>,
+    pub healthy: AtomicBool,
 }
 
 impl AccountQuota {
@@ -29,6 +39,7 @@ impl AccountQuota {
             limit_bytes,
             used_bytes: Arc::new(AtomicU64::new(used_bytes)),
             reserved_in_flight_bytes: Arc::new(AtomicU64::new(0)),
+            healthy: AtomicBool::new(true),
         }
     }
 
@@ -176,15 +187,23 @@ pub enum PlacementDecision {
 pub struct PlacementEngine {
     accounts: DashMap<String, Arc<AccountQuota>>,
     safety_margin: u64,
+    enable_striping: AtomicBool,
+    priority_order: std::sync::RwLock<Option<Vec<String>>>,
+    routing_mode: std::sync::RwLock<RoutingMode>,
+    round_robin_cursor: AtomicUsize,
 }
 
 impl PlacementEngine {
-    /// Creates a new `PlacementEngine` with the standard 16 MB safety margin.
+    /// Creates a new `PlacementEngine` with the standard 16 MB safety margin and striping disabled by default.
     #[must_use]
     pub fn new() -> Self {
         Self {
             accounts: DashMap::new(),
             safety_margin: SAFETY_MARGIN_BYTES,
+            enable_striping: AtomicBool::new(false),
+            priority_order: std::sync::RwLock::new(None),
+            routing_mode: std::sync::RwLock::new(RoutingMode::MostAvailable),
+            round_robin_cursor: AtomicUsize::new(0),
         }
     }
 
@@ -194,7 +213,74 @@ impl PlacementEngine {
         Self {
             accounts: DashMap::new(),
             safety_margin,
+            enable_striping: AtomicBool::new(false),
+            priority_order: std::sync::RwLock::new(None),
+            routing_mode: std::sync::RwLock::new(RoutingMode::MostAvailable),
+            round_robin_cursor: AtomicUsize::new(0),
         }
+    }
+
+    /// Sets or clears a custom account upload priority order (`None` restores free-space ordering).
+    pub fn set_priority_order(&self, order: Option<Vec<String>>) {
+        let normalized = order.filter(|v| !v.is_empty());
+        let is_some = normalized.is_some();
+        let mut guard = self
+            .priority_order
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = normalized;
+        if is_some {
+            self.set_routing_mode(RoutingMode::CustomPriority);
+        } else if self.routing_mode() == RoutingMode::CustomPriority {
+            self.set_routing_mode(RoutingMode::MostAvailable);
+        }
+    }
+
+    /// Sets the active upload routing policy.
+    pub fn set_routing_mode(&self, mode: RoutingMode) {
+        let mut guard = self
+            .routing_mode
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = mode;
+    }
+
+    /// Returns the active upload routing policy.
+    #[must_use]
+    pub fn routing_mode(&self) -> RoutingMode {
+        *self
+            .routing_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Marks an account healthy or unhealthy for placement eligibility.
+    pub fn set_account_health(&self, account_id: &str, healthy: bool) {
+        if let Some(acc) = self.accounts.get(account_id) {
+            acc.healthy.store(healthy, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns whether a custom account upload priority order is active.
+    #[must_use]
+    pub fn has_custom_priority(&self) -> bool {
+        self.routing_mode() == RoutingMode::CustomPriority
+            && self
+                .priority_order
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+    }
+
+    /// Enables or disables multi-account file striping (disabled by default).
+    pub fn set_striping_enabled(&self, enabled: bool) {
+        self.enable_striping.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether multi-account file striping is currently enabled.
+    #[must_use]
+    pub fn is_striping_enabled(&self) -> bool {
+        self.enable_striping.load(Ordering::Relaxed)
     }
 
     /// Registers or updates an account's quota in RAM.
@@ -274,35 +360,69 @@ impl PlacementEngine {
         prompter: &P,
         preferred_account: Option<&str>,
     ) -> Result<PlacementDecision, VfsError> {
-        // Collect snapshots of accounts and sort by effective free space descending
+        let mode = self.routing_mode();
+        let custom_order = self
+            .priority_order
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
         let mut candidates: Vec<Arc<AccountQuota>> = self
             .accounts
             .iter()
             .map(|entry| Arc::clone(entry.value()))
+            .filter(|acc| acc.healthy.load(Ordering::Relaxed))
             .collect();
-
-        candidates.sort_by_key(|b| std::cmp::Reverse(b.effective_free_bytes()));
 
         if candidates.is_empty() {
             return Err(VfsError::DiskFull);
         }
 
+        let mut rr_start: Option<usize> = None;
+        match mode {
+            RoutingMode::CustomPriority => {
+                if let Some(order) = custom_order {
+                    candidates.sort_by_key(|acc| {
+                        let rank = order
+                            .iter()
+                            .position(|id| id == &acc.account_id)
+                            .unwrap_or(usize::MAX);
+                        (rank, std::cmp::Reverse(acc.effective_free_bytes()))
+                    });
+                } else {
+                    candidates.sort_by_key(|b| std::cmp::Reverse(b.effective_free_bytes()));
+                }
+            }
+            RoutingMode::RoundRobin => {
+                candidates.sort_by(|a, b| a.account_id.cmp(&b.account_id));
+                let len = candidates.len();
+                let start = self.round_robin_cursor.load(Ordering::Relaxed) % len;
+                candidates.rotate_left(start);
+                rr_start = Some(start);
+            }
+            RoutingMode::MostAvailable => {
+                candidates.sort_by_key(|b| std::cmp::Reverse(b.effective_free_bytes()));
+            }
+        }
+
         let max_single_free = candidates
-            .first()
+            .iter()
             .map(|a| a.effective_free_bytes())
+            .max()
             .unwrap_or(0);
         let total_pool_free: u64 = candidates.iter().map(|a| a.effective_free_bytes()).sum();
 
-        // Tier 1a: Check preferred account affinity first (folder account affinity / file overwrite)
+        // Tier 1a: Check preferred account affinity first (overwrite affinity or MostAvailable folder affinity)
         if let Some(pref_id) = preferred_account
             && let Some(acc) = self.accounts.get(pref_id)
+            && acc.healthy.load(Ordering::Relaxed)
             && acc.try_reserve(size, self.safety_margin)
         {
             info!(
                 account = %acc.account_id,
                 size,
                 filename,
-                "Tier 1 (Affinity): Routed file to preferred Google account"
+                "Tier 1 (Affinity): Routed file to preferred account"
             );
             return Ok(PlacementDecision::SingleAccount(SingleReservationGuard::new(
                 acc.account_id.clone(),
@@ -313,13 +433,17 @@ impl PlacementEngine {
         }
 
         // Tier 1b: Fits single account with safety margin
-        for acc in &candidates {
+        for (offset, acc) in candidates.iter().enumerate() {
             if acc.try_reserve(size, self.safety_margin) {
+                if let Some(start) = rr_start {
+                    let next = (start + offset + 1) % candidates.len();
+                    self.round_robin_cursor.store(next, Ordering::Relaxed);
+                }
                 info!(
                     account = %acc.account_id,
                     size,
                     filename,
-                    "Tier 1: Routed file to single Google account"
+                    "Tier 1: Routed file to single account"
                 );
                 return Ok(PlacementDecision::SingleAccount(SingleReservationGuard::new(
                     acc.account_id.clone(),
@@ -331,6 +455,16 @@ impl PlacementEngine {
         }
 
         // Tier 2: Exceeds single account, but fits combined storage pool
+        if !self.is_striping_enabled() {
+            warn!(
+                filename,
+                size,
+                max_single_free,
+                "Tier 2: File exceeds single account free space and multi-account striping is disabled"
+            );
+            return Err(VfsError::DiskFull);
+        }
+
         let num_accounts = candidates.len() as u64;
         let required_pool_margin = num_accounts.saturating_mul(self.safety_margin);
 
@@ -532,6 +666,16 @@ mod tests {
         engine.register_account("acc_2", 10 * gb, 5 * gb);
 
         // Upload 7 GB file (exceeds single 5 GB, but fits in pool 10 GB)
+        // Striping is disabled by default -> must reject with DiskFull without prompting
+        let accept_prompter = AutoAcceptPrompter;
+        let disabled_err = engine
+            .resolve_placement(7 * gb, "huge.iso", &accept_prompter)
+            .await
+            .unwrap_err();
+        assert_eq!(disabled_err, VfsError::DiskFull);
+
+        // Once explicitly enabled:
+        engine.set_striping_enabled(true);
         // With AutoRejectPrompter -> should return UserCancelledChunking
         let reject_prompter = AutoRejectPrompter;
         let err = engine
@@ -541,7 +685,6 @@ mod tests {
         assert_eq!(err, VfsError::UserCancelledChunking);
 
         // With AutoAcceptPrompter -> should return StripedManifest
-        let accept_prompter = AutoAcceptPrompter;
         let decision = engine
             .resolve_placement(7 * gb, "huge.iso", &accept_prompter)
             .await
@@ -618,6 +761,81 @@ mod tests {
                 assert_eq!(guard.reserved_bytes, 12 * gb);
             }
             PlacementDecision::StripedManifest(_) => panic!("Expected single account placement"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_custom_priority_order_and_fallback() {
+        let engine = PlacementEngine::new();
+        let gb = 1024 * 1024 * 1024;
+        engine.register_account("acc_small", 15 * gb, 10 * gb); // 5 GB free
+        engine.register_account("acc_large", 30 * gb, 0); // 30 GB free
+        engine.register_account("acc_unlisted", 20 * gb, 0); // 20 GB free
+
+        engine.set_priority_order(Some(vec!["acc_small".to_string(), "acc_large".to_string()]));
+        let prompter = AutoAcceptPrompter;
+
+        // 2 GB fits on acc_small even though acc_large has more free space
+        match engine.resolve_placement(2 * gb, "p1.bin", &prompter).await.unwrap() {
+            PlacementDecision::SingleAccount(mut g) => {
+                assert_eq!(g.account_id, "acc_small");
+                g.commit();
+            }
+            PlacementDecision::StripedManifest(_) => panic!("Expected single account"),
+        }
+
+        // 10 GB exceeds remaining space on acc_small -> falls back to acc_large (next in priority)
+        match engine.resolve_placement(10 * gb, "p2.bin", &prompter).await.unwrap() {
+            PlacementDecision::SingleAccount(mut g) => {
+                assert_eq!(g.account_id, "acc_large");
+                g.commit();
+            }
+            PlacementDecision::StripedManifest(_) => panic!("Expected single account"),
+        }
+
+        // Clearing priority order restores largest-free-space ordering (acc_large & acc_unlisted tie at 20 GB)
+        engine.set_priority_order(None);
+        assert!(!engine.has_custom_priority());
+        match engine.resolve_placement(15 * gb, "p3.bin", &prompter).await.unwrap() {
+            PlacementDecision::SingleAccount(g) => {
+                assert!(g.account_id == "acc_large" || g.account_id == "acc_unlisted");
+            }
+            PlacementDecision::StripedManifest(_) => panic!("Expected single account"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_round_robin_routing_and_skip_full() {
+        let engine = PlacementEngine::new();
+        let gb = 1024 * 1024 * 1024;
+        engine.register_account("a", 15 * gb, 14 * gb); // < 1 GB free
+        engine.register_account("b", 15 * gb, 0);
+        engine.register_account("c", 15 * gb, 0);
+        engine.set_routing_mode(RoutingMode::RoundRobin);
+        let prompter = AutoAcceptPrompter;
+
+        // First 2 GB skips 'a' (full), picks 'b', advances cursor to 'c'
+        match engine.resolve_placement(2 * gb, "f1.bin", &prompter).await.unwrap() {
+            PlacementDecision::SingleAccount(mut g) => {
+                assert_eq!(g.account_id, "b");
+                g.commit();
+            }
+            _ => panic!("Expected single account"),
+        }
+        // Next 2 GB picks 'c', advances cursor past 'a' on next wrap
+        match engine.resolve_placement(2 * gb, "f2.bin", &prompter).await.unwrap() {
+            PlacementDecision::SingleAccount(mut g) => {
+                assert_eq!(g.account_id, "c");
+                g.commit();
+            }
+            _ => panic!("Expected single account"),
+        }
+        match engine.resolve_placement(2 * gb, "f3.bin", &prompter).await.unwrap() {
+            PlacementDecision::SingleAccount(mut g) => {
+                assert_eq!(g.account_id, "b");
+                g.commit();
+            }
+            _ => panic!("Expected single account"),
         }
     }
 }

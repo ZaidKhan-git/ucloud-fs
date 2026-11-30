@@ -132,17 +132,19 @@ impl AccountLimiter {
         );
     }
 
-    /// Checks if the account is currently cooling down, and waits if necessary.
+    /// Checks if the account is currently cooling down, and waits until all overlapping cooldowns elapse.
     pub async fn wait_if_cooling_down(&self) {
-        let cooldown = {
-            let guard = self.cooldown_until.read().await;
-            *guard
-        };
+        loop {
+            let cooldown = {
+                let guard = self.cooldown_until.read().await;
+                *guard
+            };
 
-        if let Some(until) = cooldown {
-            let now = Instant::now();
-            if until > now {
-                tokio::time::sleep(until - now).await;
+            match cooldown {
+                Some(until) if until > Instant::now() => {
+                    tokio::time::sleep_until(until).await;
+                }
+                _ => break,
             }
         }
     }
@@ -262,6 +264,17 @@ impl MultiTierLimiter {
         let global_limiter = Arc::clone(&self.global_limiter);
 
         tokio::time::timeout(self.backpressure_timeout, async move {
+            // Layer 3 first: Acquire per-account concurrency semaphore before consuming token-bucket quota
+            // so waiters that time out on concurrency never waste rate-limit budget.
+            let permit = match limiter.semaphore.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return Err(VfsError::InternalFault(
+                        "Account concurrency semaphore closed".to_string(),
+                    ))
+                }
+            };
+
             // Check & wait on circuit breaker cooldown if active
             limiter.wait_if_cooling_down().await;
 
@@ -278,16 +291,6 @@ impl MultiTierLimiter {
                     "Requested quota units exceed global token bucket burst capacity".to_string(),
                 ));
             }
-
-            // Layer 3: Per-account concurrency semaphore (24 permits)
-            let permit = match limiter.semaphore.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => {
-                    return Err(VfsError::InternalFault(
-                        "Account concurrency semaphore closed".to_string(),
-                    ))
-                }
-            };
 
             // Update active concurrency metrics
             let current = limiter.active_concurrency.fetch_add(1, Ordering::SeqCst) + 1;

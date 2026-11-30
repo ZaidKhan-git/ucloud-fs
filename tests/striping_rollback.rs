@@ -115,6 +115,7 @@ async fn test_multi_account_striping_and_rollback() {
     // ------------------------------------------------------------------------
     println!("--- Testing Path A: Successful 64 MB Striped Upload ---");
     let placement_a = PlacementEngine::with_safety_margin(mb);
+    placement_a.set_striping_enabled(true);
     // 3 accounts: 35 MB, 20 MB, 20 MB free (total 75 MB pool, max single 35 MB < 64 MB)
     // Forces four 16 MB chunks across the 3 accounts
     placement_a.register_account("acc_1", 40 * mb, 5 * mb);
@@ -179,6 +180,7 @@ async fn test_multi_account_striping_and_rollback() {
     deleted_chunk_ids.lock().unwrap().clear();
 
     let placement_b = PlacementEngine::with_safety_margin(mb);
+    placement_b.set_striping_enabled(true);
     placement_b.register_account("acc_1", 40 * mb, 5 * mb);
     placement_b.register_account("acc_2", 25 * mb, 5 * mb);
     placement_b.register_account("acc_3", 25 * mb, 5 * mb);

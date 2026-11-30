@@ -104,6 +104,30 @@ impl VirtualInode {
     pub fn is_google_workspace_mime(mime: &str) -> bool {
         mime.starts_with("application/vnd.google-apps.")
             && mime != "application/vnd.google-apps.folder"
+            && mime != "application/vnd.google-apps.shortcut"
+    }
+
+    /// Formats a read-only Windows `.url` shortcut payload for a Google Workspace document.
+    #[must_use]
+    pub fn workspace_url_shortcut_content(
+        google_file_id: &str,
+        web_view_link: Option<&str>,
+    ) -> String {
+        let url = web_view_link
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://drive.google.com/file/d/{google_file_id}/view"));
+        format!("[InternetShortcut]\r\nURL={url}\r\n")
+    }
+
+    /// Ensures a Google Workspace document's display name ends with `.url`.
+    #[must_use]
+    pub fn workspace_shortcut_name(name: &str) -> String {
+        if name.to_ascii_lowercase().ends_with(".url") {
+            name.to_string()
+        } else {
+            format!("{name}.url")
+        }
     }
 }
 

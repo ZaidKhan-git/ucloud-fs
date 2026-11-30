@@ -6,7 +6,7 @@ use dashmap::DashMap;
 use tracing::{debug, info};
 
 use crate::error::VfsError;
-use crate::network::client::HydratedAccountData;
+use crate::network::client::{parse_rfc3339_unix, HydratedAccountData};
 use crate::routing::inode::{NewFileParams, StorageLocation, VirtualInode};
 use crate::vfs::sandbox::{canonical_lookup_key, validate_path};
 
@@ -32,6 +32,28 @@ pub struct InMemoryRoutingTable {
     collided_dirs: DashMap<(u64, String), String>,
     /// Monotonic 64-bit inode allocator (starts at 2; 1 is always `/`)
     next_ino: AtomicU64,
+}
+
+/// Storage consumption breakdown by file category computed in RAM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StorageBreakdown {
+    pub photo_bytes: u64,
+    pub video_bytes: u64,
+    pub document_bytes: u64,
+}
+
+fn is_photo_ext(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next().map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "raw" | "tiff" | "tif")
+    )
+}
+
+fn is_video_ext(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next().map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" | "wmv" | "flv" | "ts")
+    )
 }
 
 impl InMemoryRoutingTable {
@@ -123,6 +145,31 @@ impl InMemoryRoutingTable {
         for cid in child_ids {
             if let Some(child) = self.get_inode(cid) {
                 entries.push(child);
+            }
+        }
+
+        Ok(entries)
+    }
+
+    /// Lightweight directory enumeration avoiding full `VirtualInode` / `children` cloning.
+    pub fn readdir_entries(&self, parent_ino: u64) -> Result<Vec<(u64, String, bool, u64)>, VfsError> {
+        let child_ids = {
+            let parent = self
+                .inodes
+                .get(&parent_ino)
+                .ok_or_else(|| VfsError::NotFound(format!("Parent inode {parent_ino} not found")))?;
+            if !parent.is_directory {
+                return Err(VfsError::NotFound(format!(
+                    "Inode {parent_ino} is not a directory"
+                )));
+            }
+            parent.children.clone()
+        };
+
+        let mut entries = Vec::with_capacity(child_ids.len());
+        for cid in child_ids {
+            if let Some(child) = self.inodes.get(&cid) {
+                entries.push((child.ino, child.name.clone(), child.is_directory, child.size));
             }
         }
 
@@ -228,6 +275,29 @@ impl InMemoryRoutingTable {
 
     /// Inserts a new virtual file under `parent_ino` with automatic bidirectional collision resolution.
     pub fn insert_file(&self, params: NewFileParams<'_>) -> Result<u64, VfsError> {
+        let is_workspace_doc = VirtualInode::is_google_workspace_mime(params.mime_type);
+        let workspace_name;
+        let effective_input_name = if is_workspace_doc {
+            workspace_name = VirtualInode::workspace_shortcut_name(params.name);
+            workspace_name.as_str()
+        } else {
+            params.name
+        };
+        let effective_size = if is_workspace_doc {
+            match &params.location {
+                StorageLocation::SingleAccount { google_file_id, .. } => {
+                    VirtualInode::workspace_url_shortcut_content(
+                        google_file_id,
+                        params.web_view_link.as_deref(),
+                    )
+                    .len() as u64
+                }
+                _ => params.size,
+            }
+        } else {
+            params.size
+        };
+
         let account_id_for_disambiguation = match &params.location {
             StorageLocation::SingleAccount { account_id, .. } => account_id.as_str(),
             StorageLocation::StripedManifest {
@@ -238,20 +308,20 @@ impl InMemoryRoutingTable {
         };
 
         let new_abbr = Self::account_abbreviation(account_id_for_disambiguation);
-        let canonical_base = canonical_lookup_key(params.name);
+        let canonical_base = canonical_lookup_key(effective_input_name);
         let base_key = (params.parent_ino, canonical_base.clone());
 
         let final_name = if self.collided_files.contains_key(&base_key) {
             // Base name already collided previously: suffix 3rd, 4th, or N-th account immediately
             let mut counter = 1;
             loop {
-                let candidate = Self::format_disambiguated_name(params.name, &new_abbr, counter);
+                let candidate = Self::format_disambiguated_name(effective_input_name, &new_abbr, counter);
                 if self.lookup(params.parent_ino, &candidate).is_none() {
                     break candidate;
                 }
                 counter += 1;
             }
-        } else if let Some(existing_ino) = self.lookup(params.parent_ino, params.name) {
+        } else if let Some(existing_ino) = self.lookup(params.parent_ino, effective_input_name) {
             // Collision detected! Check if existing file is from a different account
             let existing_acc_opt = self.get_inode(existing_ino).and_then(|node| match &node.location {
                 StorageLocation::SingleAccount { account_id, .. } => Some(account_id.clone()),
@@ -262,12 +332,12 @@ impl InMemoryRoutingTable {
             if let Some(existing_acc) = existing_acc_opt {
                 if existing_acc != account_id_for_disambiguation {
                     // Cross-account collision: Bidirectionally rename existing file and suffix new file!
-                    self.collided_files.insert(base_key.clone(), params.name.to_string());
+                    self.collided_files.insert(base_key.clone(), effective_input_name.to_string());
 
                     let old_abbr = Self::account_abbreviation(&existing_acc);
                     let mut old_counter = 1;
                     let old_disambiguated = loop {
-                        let candidate = Self::format_disambiguated_name(params.name, &old_abbr, old_counter);
+                        let candidate = Self::format_disambiguated_name(effective_input_name, &old_abbr, old_counter);
                         if self.lookup(params.parent_ino, &candidate).is_none() {
                             break candidate;
                         }
@@ -287,7 +357,7 @@ impl InMemoryRoutingTable {
                     // Compute disambiguated name for the new incoming file
                     let mut new_counter = 1;
                     loop {
-                        let candidate = Self::format_disambiguated_name(params.name, &new_abbr, new_counter);
+                        let candidate = Self::format_disambiguated_name(effective_input_name, &new_abbr, new_counter);
                         if self.lookup(params.parent_ino, &candidate).is_none() {
                             break candidate;
                         }
@@ -297,7 +367,7 @@ impl InMemoryRoutingTable {
                     // Same account collision: suffix new file with numeric increment
                     let mut counter = 2;
                     loop {
-                        let candidate = Self::format_disambiguated_name(params.name, &new_abbr, counter);
+                        let candidate = Self::format_disambiguated_name(effective_input_name, &new_abbr, counter);
                         if self.lookup(params.parent_ino, &candidate).is_none() {
                             break candidate;
                         }
@@ -305,20 +375,19 @@ impl InMemoryRoutingTable {
                     }
                 }
             } else {
-                params.name.to_string()
+                effective_input_name.to_string()
             }
         } else {
-            params.name.to_string()
+            effective_input_name.to_string()
         };
 
         let ino = self.allocate_ino();
-        let is_workspace_doc = VirtualInode::is_google_workspace_mime(params.mime_type);
 
         let inode = VirtualInode {
             ino,
             parent_ino: params.parent_ino,
             name: final_name.clone(),
-            size: params.size,
+            size: effective_size,
             mime_type: params.mime_type.to_string(),
             is_directory: false,
             is_workspace_doc,
@@ -939,6 +1008,35 @@ impl InMemoryRoutingTable {
             .remove(&(parent_ino, canonical_lookup_key(&removed_node.name)));
         self.collided_dirs
             .remove(&(parent_ino, canonical_lookup_key(name)));
+        self.collided_files
+            .remove(&(parent_ino, canonical_lookup_key(&removed_node.name)));
+        self.collided_files
+            .remove(&(parent_ino, canonical_lookup_key(name)));
+
+        // If `removed_node` was a disambiguated file like `report (acc_a).pdf`, clear its base entry
+        // from `collided_files` when no other siblings sharing that base name remain.
+        if let Some(open_paren) = removed_node.name.rfind(" (") {
+            let ext_part = removed_node.name.rfind('.').filter(|&dot| dot > open_paren).map(|dot| &removed_node.name[dot..]).unwrap_or("");
+            let base_candidate = format!("{}{}", &removed_node.name[..open_paren], ext_part);
+            let base_key = (parent_ino, canonical_lookup_key(&base_candidate));
+            if self.collided_files.contains_key(&base_key) {
+                let prefix = format!("{} (", &removed_node.name[..open_paren]);
+                let has_sibling = self.inodes.get(&parent_ino).is_some_and(|p| {
+                    let cids = p.children.clone();
+                    drop(p);
+                    cids.into_iter().any(|cid| {
+                        self.inodes.get(&cid).is_some_and(|n| {
+                            !n.is_directory
+                                && n.name.to_lowercase().starts_with(&prefix.to_lowercase())
+                                && n.name.ends_with(ext_part)
+                        })
+                    })
+                });
+                if !has_sibling {
+                    self.collided_files.remove(&base_key);
+                }
+            }
+        }
 
         Ok(removed_node)
     }
@@ -957,6 +1055,14 @@ impl InMemoryRoutingTable {
 
         for f in &data.files {
             if f.trashed.unwrap_or(false) {
+                continue;
+            }
+            if f.app_properties
+                .as_ref()
+                .and_then(|props| props.get("ucloud_chunk"))
+                .is_some_and(|v| v == "true")
+                || f.name.starts_with(".ucloud_chunk_")
+            {
                 continue;
             }
             if f.mime_type == "application/vnd.google-apps.folder" {
@@ -1077,6 +1183,7 @@ impl InMemoryRoutingTable {
                 .as_ref()
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
+            let mtime = parse_rfc3339_unix(file.modified_time.as_deref());
             let location = StorageLocation::SingleAccount {
                 account_id: data.account_id.clone(),
                 google_file_id: file.id.clone(),
@@ -1087,10 +1194,10 @@ impl InMemoryRoutingTable {
                 name: &file.name,
                 size,
                 mime_type: &file.mime_type,
-                modified_time: 0,
-                created_time: 0,
+                modified_time: mtime,
+                created_time: mtime,
                 location,
-                web_view_link: None,
+                web_view_link: file.web_view_link.clone(),
             })?;
         }
 
@@ -1101,6 +1208,84 @@ impl InMemoryRoutingTable {
     /// Alias for `hydrate_account_data`.
     pub fn hydrate_account_into_table(&self, data: &HydratedAccountData) -> Result<(), VfsError> {
         self.hydrate_account_data(data)
+    }
+
+    /// Computes pooled storage usage across Photos, Videos, and Documents & Other in RAM.
+    #[must_use]
+    pub fn storage_breakdown(&self) -> StorageBreakdown {
+        let mut out = StorageBreakdown::default();
+        for entry in &self.inodes {
+            let node = entry.value();
+            if node.is_directory
+                || matches!(node.location, StorageLocation::VirtualWarningNote { .. })
+            {
+                continue;
+            }
+            let mime = node.mime_type.as_str();
+            if mime.starts_with("image/")
+                || (mime == "application/octet-stream" && is_photo_ext(&node.name))
+            {
+                out.photo_bytes = out.photo_bytes.saturating_add(node.size);
+            } else if mime.starts_with("video/")
+                || (mime == "application/octet-stream" && is_video_ext(&node.name))
+            {
+                out.video_bytes = out.video_bytes.saturating_add(node.size);
+            } else {
+                out.document_bytes = out.document_bytes.saturating_add(node.size);
+            }
+        }
+        out
+    }
+
+    /// Computes total file bytes currently indexed in RAM for `account_id`.
+    #[must_use]
+    pub fn account_used_bytes(&self, account_id: &str) -> u64 {
+        let mut total = 0u64;
+        for entry in &self.inodes {
+            let node = entry.value();
+            if node.is_directory {
+                continue;
+            }
+            if let StorageLocation::SingleAccount { account_id: acc, .. } = &node.location
+                && acc == account_id
+            {
+                total = total.saturating_add(node.size);
+            }
+        }
+        total
+    }
+
+    /// Removes indexed single-account entries for `account_id` whose remote ID is absent from `live_keys`.
+    pub fn prune_account_missing_keys(
+        &self,
+        account_id: &str,
+        live_keys: &std::collections::HashSet<String>,
+    ) -> usize {
+        let mut to_remove: Vec<(u64, String, String)> = Vec::new();
+        for entry in &self.inodes {
+            let node = entry.value();
+            if node.is_directory {
+                continue;
+            }
+            if let StorageLocation::SingleAccount {
+                account_id: acc,
+                google_file_id,
+            } = &node.location
+                && acc == account_id
+                && !live_keys.contains(google_file_id)
+            {
+                to_remove.push((node.parent_ino, node.name.clone(), google_file_id.clone()));
+            }
+        }
+        let mut removed = 0usize;
+        for (parent_ino, name, fid) in to_remove {
+            if self.remove(parent_ino, &name).is_ok() {
+                self.reverse_cloud_index
+                    .remove(&(account_id.to_string(), fid));
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Wipes all in-memory tables and resets the state to root `/` (called on logout / session lock).
@@ -1391,5 +1576,65 @@ mod tests {
         let dir2_children = table.readdir(dir2).unwrap();
         assert_eq!(dir2_children.len(), 1);
         assert_eq!(dir2_children[0].ino, file_ino);
+    }
+
+    #[test]
+    fn test_storage_breakdown_and_prune() {
+        let table = InMemoryRoutingTable::new();
+        table
+            .insert_file(NewFileParams {
+                parent_ino: 1,
+                name: "pic.jpg",
+                size: 100,
+                mime_type: "application/octet-stream",
+                modified_time: 0,
+                created_time: 0,
+                location: StorageLocation::SingleAccount {
+                    account_id: "s3:1".to_string(),
+                    google_file_id: "k1".to_string(),
+                },
+                web_view_link: None,
+            })
+            .unwrap();
+        table
+            .insert_file(NewFileParams {
+                parent_ino: 1,
+                name: "clip.mp4",
+                size: 250,
+                mime_type: "video/mp4",
+                modified_time: 0,
+                created_time: 0,
+                location: StorageLocation::SingleAccount {
+                    account_id: "s3:1".to_string(),
+                    google_file_id: "k2".to_string(),
+                },
+                web_view_link: None,
+            })
+            .unwrap();
+        table
+            .insert_file(NewFileParams {
+                parent_ino: 1,
+                name: "doc.pdf",
+                size: 50,
+                mime_type: "application/pdf",
+                modified_time: 0,
+                created_time: 0,
+                location: StorageLocation::SingleAccount {
+                    account_id: "s3:1".to_string(),
+                    google_file_id: "k3".to_string(),
+                },
+                web_view_link: None,
+            })
+            .unwrap();
+
+        let b = table.storage_breakdown();
+        assert_eq!(b.photo_bytes, 100);
+        assert_eq!(b.video_bytes, 250);
+        assert_eq!(b.document_bytes, 50);
+        assert_eq!(table.account_used_bytes("s3:1"), 400);
+
+        let live: std::collections::HashSet<String> = ["k1".to_string(), "k3".to_string()].into_iter().collect();
+        assert_eq!(table.prune_account_missing_keys("s3:1", &live), 1);
+        assert_eq!(table.account_used_bytes("s3:1"), 150);
     }
 }
