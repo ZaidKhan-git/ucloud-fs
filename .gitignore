@@ -26,11 +26,12 @@ client_secret*.json
 *.pfx
 vault.enc
 
-# AI dev-workflow & graphify cache (keep GRAPH_REPORT.md tracked)
+# Developer-only plans, AI workflows & knowledge graph (kept locally, excluded from public repo)
 .agents/
 design_draft.md
-graphify-out/*
-!graphify-out/GRAPH_REPORT.md
+docs/designs/
+docs/v2_implementation_plan.md
+graphify-out/
 
 # OS-generated files & noise
 Thumbs.db
