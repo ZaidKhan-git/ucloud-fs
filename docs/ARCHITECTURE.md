@@ -1,10 +1,10 @@
-# ucloud-fs v3.0.1 Architecture
+# UcloudFS v3.0.4 Architecture
 
 ## 1. High-Level Overview
 
-`ucloud-fs` is structured as a Cargo workspace with two crates and an embedded frontend:
+`UcloudFS` is structured as a Cargo workspace with two crates and an embedded frontend (`x86_64-pc-windows-msvc` with static `WebView2LoaderStatic.lib` and `static_vcruntime` for zero external runtime DLLs):
 - **`ucloud-fs` (`src/`)**: Core VFS library and CLI binary (`ucloud-fs.exe`). Owns WinFsp callbacks, in-memory routing, placement policies, streaming caches, encryption, and cloud provider clients.
-- **`ucloud-fs-desktop` (`src-tauri/` + `ui/`)**: Tauri 2 desktop shell (`ucloud-fs-desktop.exe`) embedding the React + Vite + Tailwind CSS v4 Command Deck (`ui/dist`) via `custom-protocol`, with custom Figma app/tray icons (`src-tauri/icons/icon.ico`, `icon.png`) and first-launch Welcome / `?` Help modals.
+- **`ucloud-fs-desktop` (`src-tauri/` + `ui/`)**: Tauri 2 desktop shell (`ucloud-fs-desktop.exe`) embedding the React + Vite + Tailwind CSS v4 Command Deck (`ui/dist`) via `custom-protocol`, with custom Figma app/tray icons (`src-tauri/icons/icon.ico`, `icon.png`), a `380×500` System Tray Flyout (`TrayFlyout.tsx` at `?view=tray`), a Windows Named Pipe single-instance lock (`\\.\pipe\ucloud-fs-desktop-wakeup`), and a 3-step Onboarding Wizard / `?` Help modal.
 
 ```mermaid
 flowchart TB

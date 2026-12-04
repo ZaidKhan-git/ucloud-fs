@@ -1,0 +1,60 @@
+name: Release Build (Windows MSVC)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build Command Deck UI
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+
+      - name: Run unit & integration tests
+        run: cargo test -p ucloud-fs
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Verify zero WebView2Loader.dll / VCRUNTIME140.dll imports
+        shell: pwsh
+        run: |
+          if (Test-Path "target\x86_64-pc-windows-msvc\release\WebView2Loader.dll") {
+            throw "WebView2Loader.dll should not be emitted on MSVC static build"
+          }
+          $deps = dumpbin /dependents "target\x86_64-pc-windows-msvc\release\ucloud-fs-desktop.exe" | Out-String
+          Write-Host $deps
+          if ($deps -match "WebView2Loader\.dll" -or $deps -match "VCRUNTIME140") {
+            throw "Unexpected runtime DLL dependency found in ucloud-fs-desktop.exe"
+          }
+
+      - name: Upload release executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: ucloud-fs-windows-x64
+          path: |
+            target/x86_64-pc-windows-msvc/release/ucloud-fs-desktop.exe
+            target/x86_64-pc-windows-msvc/release/ucloud-fs.exe

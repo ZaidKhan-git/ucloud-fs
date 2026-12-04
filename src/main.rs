@@ -295,7 +295,7 @@ fn resolve_client_credentials(cred: &AccountCredentials) -> Result<(String, Stri
     }
 
     Err(VfsError::PermissionDenied(format!(
-        "Missing OAuth Client ID or Client Secret for account '{}'. Set personal credentials with 'ucloud-fs set-credentials', set UCLOUD_CLIENT_ID and UCLOUD_CLIENT_SECRET environment variables, or re-authenticate with 'ucloud-fs login --client-id <ID> --client-secret <SECRET>'.",
+        "Missing OAuth Client ID or Client Secret for account '{}'. Set personal credentials with 'UcloudFS set-credentials', set UCLOUD_CLIENT_ID and UCLOUD_CLIENT_SECRET environment variables, or re-authenticate with 'UcloudFS login --client-id <ID> --client-secret <SECRET>'.",
         cred.account_id
     )))
 }
@@ -431,11 +431,11 @@ fn print_usage() {
     println!(
         "\n================================================================================"
     );
-    println!("  ucloud-fs: Pure-Rust Unified Cloud VFS Router");
+    println!("  UcloudFS: Pure-Rust Unified Cloud VFS Router");
     println!(
         "================================================================================"
     );
-    println!("Usage: ucloud-fs <COMMAND> [OPTIONS]\n");
+    println!("Usage: UcloudFS <COMMAND> [OPTIONS]\n");
     println!("Commands:");
     println!("  add-account     Link an additional cloud storage account (alias: login)");
     println!("                  Options: [--provider google|onedrive|dropbox] [--client-id <ID>] [--client-secret <SECRET>] [--use-default-app]");
@@ -444,10 +444,10 @@ fn print_usage() {
     println!("  set-credentials Configure primary OAuth Client ID and Secret per provider");
     println!("                  Options: [--provider google|onedrive|dropbox] [--client-id <ID>] [--client-secret <SECRET>] [--reset]");
     println!("  remove-account  Remove a linked Google Drive account from the vault");
-    println!("                  Usage: ucloud-fs remove-account <EMAIL>");
+    println!("                  Usage: UcloudFS remove-account <EMAIL>");
     println!("  clear-accounts  Remove all linked accounts from the vault");
     println!("  prune-accounts  Remove all accounts except the specified account");
-    println!("                  Usage: ucloud-fs prune-accounts [KEEP_EMAIL]");
+    println!("                  Usage: UcloudFS prune-accounts [KEEP_EMAIL]");
     println!("  status          Display encrypted vault status and live storage quota");
     println!("  test-live       Execute real-world live test suite against linked account");
     println!("  mount [DRIVE]   Mount the unified virtual filesystem (default: X:)");
@@ -525,7 +525,7 @@ async fn cmd_login(
     println!(
         "\n================================================================================"
     );
-    println!("  ucloud-fs OAuth 2.0 PKCE Authentication ({})", provider_display_name(provider));
+    println!("  UcloudFS OAuth 2.0 PKCE Authentication ({})", provider_display_name(provider));
     println!(
         "================================================================================\n"
     );
@@ -545,7 +545,7 @@ async fn cmd_login(
             provider_display_name(provider)
         );
         println!(
-            "  Please pass --client-id or run 'ucloud-fs set-credentials --provider {}' to bind your own app.",
+            "  Please pass --client-id or run 'UcloudFS set-credentials --provider {}' to bind your own app.",
             match provider {
                 ProviderKind::OneDrive => "onedrive",
                 ProviderKind::Dropbox => "dropbox",
@@ -620,7 +620,7 @@ async fn cmd_login(
             provider_display_name(provider)
         );
         println!(
-            "  This feature is under production. Please run 'ucloud-fs set-credentials --provider {}' once you have your own Client ID.",
+            "  This feature is under production. Please run 'UcloudFS set-credentials --provider {}' once you have your own Client ID.",
             match provider {
                 ProviderKind::OneDrive => "onedrive",
                 ProviderKind::Dropbox => "dropbox",
@@ -787,7 +787,7 @@ async fn cmd_login(
         .user
         .as_ref()
         .and_then(|u| u.email_address.clone())
-        .unwrap_or_else(|| "primary_account@ucloud-fs".to_string());
+        .unwrap_or_else(|| "primary_account@UcloudFS".to_string());
 
     let (limit_bytes, used_bytes) = if let Some(quota) = &about.storage_quota {
         let lim = quota.limit.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(15 * 1024 * 1024 * 1024);
@@ -830,7 +830,7 @@ async fn cmd_login(
     println!("  Used Storage:      {used_gb:.2} GB");
     println!("  Available Storage: {free_gb:.2} GB");
     println!("\nCredentials encrypted and stored in {VAULT_FILE}");
-    println!("You can now run: ucloud-fs test-live OR ucloud-fs mount X:\n");
+    println!("You can now run: UcloudFS test-live OR UcloudFS mount X:\n");
 
     Ok(())
 }
@@ -886,7 +886,7 @@ async fn cmd_set_credentials(
     println!(
         "\n================================================================================"
     );
-    println!("  ucloud-fs Primary OAuth Credentials Configuration ({})", provider_display_name(provider));
+    println!("  UcloudFS Primary OAuth Credentials Configuration ({})", provider_display_name(provider));
     println!(
         "================================================================================\n"
     );
@@ -1022,21 +1022,21 @@ async fn cmd_prune_accounts(keep_email: &str) -> Result<(), Box<dyn std::error::
 async fn cmd_clear_accounts() -> Result<(), Box<dyn std::error::Error>> {
     save_vault_credentials(&[]).await?;
     println!("\nSUCCESS: All accounts have been cleared from {VAULT_FILE}.");
-    println!("No accounts are linked by default. Run 'ucloud-fs login' to link an account before mounting.\n");
+    println!("No accounts are linked by default. Run 'UcloudFS login' to link an account before mounting.\n");
     Ok(())
 }
 
 async fn cmd_status() -> Result<(), Box<dyn std::error::Error>> {
     let creds = load_vault_credentials().await?;
     if creds.is_empty() {
-        println!("\nNo linked accounts found in {VAULT_FILE}. Run 'ucloud-fs login' to authenticate.\n");
+        println!("\nNo linked accounts found in {VAULT_FILE}. Run 'UcloudFS login' to authenticate.\n");
         return Ok(());
     }
 
     println!(
         "\n================================================================================"
     );
-    println!("  ucloud-fs Account Vault Status");
+    println!("  UcloudFS Account Vault Status");
     println!(
         "================================================================================\n"
     );
@@ -1085,7 +1085,7 @@ async fn cmd_status() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(e) => {
                     println!(
-                        "[{}] Account: {} | Token refresh failed: {e} (run 'ucloud-fs login' to re-authorize)",
+                        "[{}] Account: {} | Token refresh failed: {e} (run 'UcloudFS login' to re-authorize)",
                         idx + 1,
                         cred.account_id
                     );
@@ -1142,14 +1142,14 @@ async fn cmd_test_live() -> Result<(), Box<dyn std::error::Error>> {
     let mut creds = load_vault_credentials().await?;
     if creds.is_empty() {
         return Err(Box::new(VfsError::PermissionDenied(
-            "No authenticated accounts found in vault.enc. Please run 'ucloud-fs login' first.".to_string(),
+            "No authenticated accounts found in vault.enc. Please run 'UcloudFS login' first.".to_string(),
         )));
     }
 
     println!(
         "\n================================================================================"
     );
-    println!("  ucloud-fs Real-World Live Verification Suite");
+    println!("  UcloudFS Real-World Live Verification Suite");
     println!(
         "================================================================================\n"
     );
@@ -1240,7 +1240,7 @@ async fn cmd_test_live() -> Result<(), Box<dyn std::error::Error>> {
     // [5/7] Real Cloud Resumable Upload Test
     println!("\n[5/7] Testing live resumable upload (creating smoke test file)...");
     let test_filename = format!("__ucloud_smoke_test_{}.txt", uuid::Uuid::new_v4());
-    let test_content = b"ucloud-fs zero-disk ephemeral stream verification test payload.\n";
+    let test_content = b"UcloudFS zero-disk ephemeral stream verification test payload.\n";
     let test_bytes = Bytes::from_static(test_content);
 
     let mut hasher = Sha256::new();
@@ -1415,10 +1415,10 @@ async fn cmd_mount(
         if !mutex_handle.is_null() {
             unsafe { windows_sys::Win32::Foundation::CloseHandle(mutex_handle); }
         }
-        eprintln!("\n[ERROR] Another instance of ucloud-fs is already running.");
-        eprintln!("Please terminate existing ucloud-fs processes first before mounting.\n");
+        eprintln!("\n[ERROR] Another instance of UcloudFS is already running.");
+        eprintln!("Please terminate existing UcloudFS processes first before mounting.\n");
         return Err(Box::new(VfsError::InternalFault(
-            "Another instance of ucloud-fs is already running".to_string(),
+            "Another instance of UcloudFS is already running".to_string(),
         )));
     }
     let _mutex_guard = SendWinHandle(mutex_handle);
@@ -1426,14 +1426,14 @@ async fn cmd_mount(
     let mut creds = load_vault_credentials().await?;
     if creds.is_empty() {
         return Err(Box::new(VfsError::PermissionDenied(
-            "No authenticated accounts found in vault.enc. Please run 'ucloud-fs login' or 'ucloud-fs add-account' first.".to_string(),
+            "No authenticated accounts found in vault.enc. Please run 'UcloudFS login' or 'UcloudFS add-account' first.".to_string(),
         )));
     }
 
     println!(
         "\n================================================================================"
     );
-    println!("  ucloud-fs Virtual Filesystem Mounting");
+    println!("  UcloudFS Virtual Filesystem Mounting");
     println!("  Target Drive Letter: {drive_letter}");
     println!("  Volume Label:        {volume_label}");
     println!(
@@ -1485,7 +1485,7 @@ async fn cmd_mount(
                 }
                 Err(e) => {
                     eprintln!(
-                        "Failed to refresh token for {}: {e} (run 'ucloud-fs login' if the OAuth client changed)",
+                        "Failed to refresh token for {}: {e} (run 'UcloudFS login' if the OAuth client changed)",
                         cred.account_id
                     );
                 }
@@ -1814,7 +1814,7 @@ async fn cmd_mount(
     sync_task.abort();
     let _ = mount_guard.unmount();
     drop(_mutex_guard);
-    println!("ucloud-fs successfully unmounted. Ephemeral caches purged. Goodbye!\n");
+    println!("UcloudFS successfully unmounted. Ephemeral caches purged. Goodbye!\n");
 
     Ok(())
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import logoMark from "./assets/logo-mark.svg";
 import gdriveIcon from "./assets/provider-gdrive.svg";
@@ -11,15 +12,64 @@ import iconCheck from "./assets/icon-check.svg";
 import {
   AccountInfo,
   BackendState,
+  CREATOR_NAME,
   DeckTab,
+  DependencyStatus,
   POOL_COLORS,
   ProviderKind,
+  REPO_URL,
   RoutingMode,
   ThemeMode,
+  WEBVIEW2_DOWNLOAD_URL,
+  WINFSP_DOWNLOAD_URL,
   formatGb,
 } from "./types";
 
 const TABS: DeckTab[] = ["Drive", "Accounts", "Activity", "Settings"];
+
+type OAuthSavedEntry = {
+  clientId: string;
+  clientSecret: string;
+  useDefault?: boolean;
+};
+
+function readSavedOAuthMap(): Partial<Record<ProviderKind, OAuthSavedEntry>> {
+  try {
+    const raw = localStorage.getItem("ucloud_oauth_saved");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") return parsed;
+    }
+    // Migrate legacy single-pair keys if present
+    const legacyId = localStorage.getItem("ucloud_oauth_client_id") || "";
+    const legacySec = localStorage.getItem("ucloud_oauth_client_secret") || "";
+    const legacyDef = localStorage.getItem("ucloud_oauth_use_default") === "true";
+    if (legacyId || legacySec || legacyDef) {
+      return { GoogleDrive: { clientId: legacyId, clientSecret: legacySec, useDefault: legacyDef } };
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return {};
+}
+
+function writeSavedOAuthEntry(provider: ProviderKind, entry: OAuthSavedEntry) {
+  if (provider === "S3") return;
+  const next = readSavedOAuthMap();
+  next[provider] = {
+    clientId: entry.clientId,
+    clientSecret: entry.clientSecret,
+    useDefault: provider === "GoogleDrive" ? Boolean(entry.useDefault) : false,
+  };
+  localStorage.setItem("ucloud_oauth_saved", JSON.stringify(next));
+}
+
+function clearSavedOAuthStorage() {
+  localStorage.removeItem("ucloud_oauth_saved");
+  localStorage.removeItem("ucloud_oauth_use_default");
+  localStorage.removeItem("ucloud_oauth_client_id");
+  localStorage.removeItem("ucloud_oauth_client_secret");
+}
 
 function providerMeta(p: ProviderKind) {
   switch (p) {
@@ -51,6 +101,9 @@ export default function App() {
   );
   const [highSecurity, setHighSecurity] = useState(
     () => localStorage.getItem("ucloud_high_security") === "true",
+  );
+  const [autoOpenExplorer, setAutoOpenExplorer] = useState(
+    () => localStorage.getItem("ucloud_auto_open_explorer") === "true",
   );
   const [routingMode, setRoutingMode] = useState<RoutingMode>(() => {
     const saved = localStorage.getItem("ucloud_routing_mode");
@@ -95,14 +148,32 @@ export default function App() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [showConnectPicker, setShowConnectPicker] = useState(false);
-  const [showWelcome, setShowWelcome] = useState(
-    () => localStorage.getItem("ucloud_welcomed") !== "true",
-  );
+  const [showWelcome, setShowWelcome] = useState(false);
+  const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
+  const [wizardSuspended, setWizardSuspended] = useState(false);
+  const [deps, setDeps] = useState<DependencyStatus | null>(null);
+  const [depsBusy, setDepsBusy] = useState(false);
+  const [stateLoaded, setStateLoaded] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const dismissWelcome = (openHelp = false) => {
-    localStorage.setItem("ucloud_welcomed", "true");
+    localStorage.setItem("ucloud_welcomed_v3", "true");
     setShowWelcome(false);
+    setWizardSuspended(false);
     if (openHelp) setShowHelp(true);
+  };
+  const refreshDeps = async () => {
+    setDepsBusy(true);
+    try {
+      const res = await invoke<DependencyStatus>("check_dependencies");
+      setDeps(res);
+    } catch {
+      // ignore
+    } finally {
+      setDepsBusy(false);
+    }
+  };
+  const openExternal = (url: string) => {
+    invoke("open_external_url", { url }).catch((e) => setErrorBanner(String(e)));
   };
   const [addProvider, setAddProvider] = useState<ProviderKind>("GoogleDrive");
   const [s3Name, setS3Name] = useState("");
@@ -117,41 +188,87 @@ export default function App() {
   const [rememberOAuth, setRememberOAuth] = useState(
     () => localStorage.getItem("ucloud_oauth_remember") === "true",
   );
-  const [addClientId, setAddClientId] = useState(() =>
-    localStorage.getItem("ucloud_oauth_remember") === "true"
-      ? localStorage.getItem("ucloud_oauth_client_id") || ""
-      : "",
-  );
-  const [addClientSecret, setAddClientSecret] = useState(() =>
-    localStorage.getItem("ucloud_oauth_remember") === "true"
-      ? localStorage.getItem("ucloud_oauth_client_secret") || ""
-      : "",
-  );
-  const [addUseDefault, setAddUseDefault] = useState(() =>
-    localStorage.getItem("ucloud_oauth_remember") === "true"
-      ? localStorage.getItem("ucloud_oauth_use_default") === "true"
-      : false,
-  );
+  const [addClientId, setAddClientId] = useState(() => {
+    if (localStorage.getItem("ucloud_oauth_remember") !== "true") return "";
+    return readSavedOAuthMap().GoogleDrive?.clientId || "";
+  });
+  const [addClientSecret, setAddClientSecret] = useState(() => {
+    if (localStorage.getItem("ucloud_oauth_remember") !== "true") return "";
+    return readSavedOAuthMap().GoogleDrive?.clientSecret || "";
+  });
+  const [addUseDefault, setAddUseDefault] = useState(() => {
+    if (localStorage.getItem("ucloud_oauth_remember") !== "true") return false;
+    return Boolean(readSavedOAuthMap().GoogleDrive?.useDefault);
+  });
   const [addBusy, setAddBusy] = useState(false);
 
-  useEffect(() => {
-    localStorage.setItem("ucloud_oauth_remember", String(rememberOAuth));
-    if (rememberOAuth) {
-      localStorage.setItem("ucloud_oauth_use_default", String(addUseDefault));
-      localStorage.setItem("ucloud_oauth_client_id", addClientId);
-      localStorage.setItem("ucloud_oauth_client_secret", addClientSecret);
-    } else {
-      localStorage.removeItem("ucloud_oauth_use_default");
-      localStorage.removeItem("ucloud_oauth_client_id");
-      localStorage.removeItem("ucloud_oauth_client_secret");
+  const handleSelectProvider = (prov: ProviderKind) => {
+    setAddProvider(prov);
+    if (prov === "S3") {
+      setAddUseDefault(false);
+      return;
     }
-  }, [rememberOAuth, addUseDefault, addClientId, addClientSecret]);
-
-  useEffect(() => {
-    if (addProvider !== "GoogleDrive" && addUseDefault) {
+    if (rememberOAuth) {
+      const saved = readSavedOAuthMap()[prov];
+      setAddClientId(saved?.clientId || "");
+      setAddClientSecret(saved?.clientSecret || "");
+      setAddUseDefault(prov === "GoogleDrive" ? Boolean(saved?.useDefault) : false);
+    } else {
+      setAddClientId("");
+      setAddClientSecret("");
       setAddUseDefault(false);
     }
-  }, [addProvider, addUseDefault]);
+  };
+
+  const handleRememberOAuthChange = (checked: boolean) => {
+    setRememberOAuth(checked);
+    localStorage.setItem("ucloud_oauth_remember", String(checked));
+    if (checked) {
+      if (addProvider !== "S3") {
+        writeSavedOAuthEntry(addProvider, {
+          clientId: addClientId,
+          clientSecret: addClientSecret,
+          useDefault: addUseDefault,
+        });
+      }
+    } else {
+      clearSavedOAuthStorage();
+    }
+  };
+
+  const handleClientIdChange = (v: string) => {
+    setAddClientId(v);
+    if (rememberOAuth && addProvider !== "S3") {
+      writeSavedOAuthEntry(addProvider, {
+        clientId: v,
+        clientSecret: addClientSecret,
+        useDefault: addUseDefault,
+      });
+    }
+  };
+
+  const handleClientSecretChange = (v: string) => {
+    setAddClientSecret(v);
+    if (rememberOAuth && addProvider !== "S3") {
+      writeSavedOAuthEntry(addProvider, {
+        clientId: addClientId,
+        clientSecret: v,
+        useDefault: addUseDefault,
+      });
+    }
+  };
+
+  const handleUseDefaultChange = (v: boolean) => {
+    const nextDef = addProvider === "GoogleDrive" ? v : false;
+    setAddUseDefault(nextDef);
+    if (rememberOAuth && addProvider !== "S3") {
+      writeSavedOAuthEntry(addProvider, {
+        clientId: addClientId,
+        clientSecret: addClientSecret,
+        useDefault: nextDef,
+      });
+    }
+  };
 
   useEffect(() => {
     if (state.is_mounted && showAdd) {
@@ -180,9 +297,10 @@ export default function App() {
     localStorage.setItem("ucloud_volume_label", volumeLabel);
     localStorage.setItem("ucloud_enable_striping", String(enableStriping));
     localStorage.setItem("ucloud_high_security", String(highSecurity));
+    localStorage.setItem("ucloud_auto_open_explorer", String(autoOpenExplorer));
     localStorage.setItem("ucloud_routing_mode", routingMode);
     localStorage.setItem("ucloud_pool_priority_order", JSON.stringify(priorityOrder));
-  }, [driveLetter, volumeLabel, enableStriping, highSecurity, routingMode, priorityOrder]);
+  }, [driveLetter, volumeLabel, enableStriping, highSecurity, autoOpenExplorer, routingMode, priorityOrder]);
 
   useEffect(() => {
     const ids = state.accounts.map((a) => a.account_id);
@@ -202,11 +320,33 @@ export default function App() {
     try {
       const next = await invoke<BackendState>("get_state");
       setState(next);
+      setStateLoaded(true);
       setErrorBanner(null);
     } catch (e) {
+      setStateLoaded(true);
       setErrorBanner(String(e));
     }
   }
+
+  useEffect(() => {
+    if (!stateLoaded) return;
+    if (localStorage.getItem("ucloud_welcomed_v3") !== "true") {
+      setShowWelcome(true);
+      refreshDeps();
+    }
+  }, [stateLoaded]);
+
+  useEffect(() => {
+    const unlistenPromise = listen<string>("navigate-tab", (ev) => {
+      const target = ev.payload;
+      if (target === "Drive" || target === "Accounts" || target === "Activity" || target === "Settings") {
+        setTab(target);
+      }
+    });
+    return () => {
+      unlistenPromise.then((u) => u());
+    };
+  }, []);
 
   useEffect(() => {
     refreshState();
@@ -234,6 +374,9 @@ export default function App() {
           routingMode,
           priorityOrder: routingMode === "CustomPriority" ? priorityOrder : null,
         });
+        if (autoOpenExplorer) {
+          invoke("open_in_explorer", { driveLetter }).catch(() => {});
+        }
       }
       await refreshState();
     } catch (e) {
@@ -317,8 +460,16 @@ export default function App() {
           useDefaultApp: addUseDefault,
         });
         if (addAttemptRef.current !== attempt) return;
-        setAddClientId("");
-        setAddClientSecret("");
+        if (rememberOAuth) {
+          writeSavedOAuthEntry(addProvider, {
+            clientId: addClientId,
+            clientSecret: addClientSecret,
+            useDefault: addUseDefault,
+          });
+        } else {
+          setAddClientId("");
+          setAddClientSecret("");
+        }
       }
       setShowAdd(false);
       await refreshState();
@@ -368,9 +519,9 @@ export default function App() {
       >
         <div className="flex items-center gap-[20px]" data-tauri-drag-region>
           <div className="flex items-center gap-[8px]" data-tauri-drag-region>
-            <img src={logoMark} alt="Ucloud-fs" className="h-[34px] w-[34px]" />
+            <img src={logoMark} alt="UcloudFS" className="h-[34px] w-[34px]" />
             <span className="text-[13px] font-medium leading-[18px] text-[var(--text-primary)]">
-              Ucloud-fs
+              UcloudFS
             </span>
           </div>
 
@@ -460,6 +611,22 @@ export default function App() {
 
       {/* Main Workspace */}
       <main className="flex-1 overflow-y-auto bg-[var(--bg-panel)] p-[20px]">
+        {wizardSuspended && (
+          <div className="mb-[12px] flex items-center justify-between gap-[10px] rounded-[6px] border border-[var(--accent-primary)] bg-[var(--tint-accent)] px-[12px] py-[8px] text-[12.5px] text-[var(--text-primary)]">
+            <span>Setup Wizard paused while linking accounts ({state.accounts.length} linked).</span>
+            <button
+              type="button"
+              onClick={() => {
+                setWizardSuspended(false);
+                setShowWelcome(true);
+                setWizardStep(2);
+              }}
+              className="cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[10px] py-[4px] text-[12px] font-medium text-white hover:opacity-90"
+            >
+              ← Back to Setup Wizard
+            </button>
+          </div>
+        )}
         {errorBanner && (
           <div className="mb-[12px] flex items-center justify-between gap-[10px] rounded-[6px] border border-[var(--status-danger)] bg-[var(--tint-danger)] px-[12px] py-[8px] text-[12.5px] text-[var(--status-danger)]">
             <span>{errorBanner}</span>
@@ -503,15 +670,15 @@ export default function App() {
             setShowConnectPicker={setShowConnectPicker}
             onGoToDrive={() => setTab("Drive")}
             addProvider={addProvider}
-            setAddProvider={setAddProvider}
+            setAddProvider={handleSelectProvider}
             addClientId={addClientId}
-            setAddClientId={setAddClientId}
+            setAddClientId={handleClientIdChange}
             addClientSecret={addClientSecret}
-            setAddClientSecret={setAddClientSecret}
+            setAddClientSecret={handleClientSecretChange}
             addUseDefault={addUseDefault}
-            setAddUseDefault={setAddUseDefault}
+            setAddUseDefault={handleUseDefaultChange}
             rememberOAuth={rememberOAuth}
-            setRememberOAuth={setRememberOAuth}
+            setRememberOAuth={handleRememberOAuthChange}
             s3Name={s3Name}
             setS3Name={setS3Name}
             s3Bucket={s3Bucket}
@@ -551,6 +718,8 @@ export default function App() {
             setEnableStriping={setEnableStriping}
             highSecurity={highSecurity}
             setHighSecurity={setHighSecurity}
+            autoOpenExplorer={autoOpenExplorer}
+            setAutoOpenExplorer={setAutoOpenExplorer}
             routingMode={routingMode}
             setRoutingMode={setRoutingMode}
             isMounted={state.is_mounted}
@@ -558,16 +727,40 @@ export default function App() {
         )}
       </main>
 
-      {showWelcome && (
-        <WelcomeModal
+      {showWelcome && !wizardSuspended && (
+        <WelcomeWizardModal
+          step={wizardStep}
+          setStep={setWizardStep}
+          deps={deps}
+          depsBusy={depsBusy}
+          onRefreshDeps={refreshDeps}
+          onOpenExternal={openExternal}
+          accountsCount={state.accounts.length}
+          isMounted={state.is_mounted}
           driveLetter={driveLetter}
-          onGetStarted={() => dismissWelcome(false)}
+          setDriveLetter={setDriveLetter}
+          volumeLabel={volumeLabel}
+          setVolumeLabel={setVolumeLabel}
+          onConnectAccount={() => {
+            setWizardSuspended(true);
+            setShowWelcome(false);
+            setTab("Accounts");
+            setShowConnectPicker(true);
+          }}
+          onFinish={() => dismissWelcome(false)}
           onOpenHelp={() => dismissWelcome(true)}
         />
       )}
       {showHelp && (
         <HelpModal
           driveLetter={driveLetter}
+          onRunWizard={() => {
+            setShowHelp(false);
+            setWizardStep(1);
+            setWizardSuspended(false);
+            setShowWelcome(true);
+          }}
+          onOpenExternal={openExternal}
           onClose={() => setShowHelp(false)}
         />
       )}
@@ -1324,13 +1517,71 @@ function ActivityView({ state }: { state: BackendState }) {
     100,
     (state.telemetry.ram_used_bytes / Math.max(1, state.telemetry.ram_ceiling_bytes)) * 100,
   );
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  async function handleCopyLog() {
+    const eventsText =
+      state.telemetry.recent_events.length === 0
+        ? `Current Status: ${state.status_banner}`
+        : [...state.telemetry.recent_events].reverse().join("\n");
+    const payload = [
+      `UcloudFS Activity Log`,
+      `Mount: ${state.is_mounted ? `Connected (${state.drive_letter})` : "Disconnected"}`,
+      `RAM Cache: ${ramMb} MB / ${ceilMb} MB`,
+      `Indexed Inodes: ${state.telemetry.indexed_inodes}`,
+      `--- Events ---`,
+      eventsText,
+    ].join("\n");
+
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(payload);
+      ok = true;
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = payload;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      setCopied(true);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+    }
+  }
 
   return (
     <div className="flex h-full gap-[16px]">
       <section className="flex flex-[1.4] flex-col gap-[10px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-card)] px-[20px] py-[18px]">
-        <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-          Recent Activity &amp; Streaming
-        </h2>
+        <div className="flex items-center justify-between gap-[10px]">
+          <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
+            Recent Activity &amp; Streaming
+          </h2>
+          <button
+            type="button"
+            onClick={handleCopyLog}
+            className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[10px] py-[4px] text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)]"
+          >
+            {copied ? "Copied!" : "Copy Log"}
+          </button>
+        </div>
         <div className="flex flex-col gap-[8px] overflow-y-auto">
           {state.telemetry.recent_events.length === 0 ? (
             <p className="text-[12.5px] text-[var(--text-secondary)]">
@@ -1432,10 +1683,32 @@ function SettingsView(props: {
   setEnableStriping: (v: boolean) => void;
   highSecurity: boolean;
   setHighSecurity: (v: boolean) => void;
+  autoOpenExplorer: boolean;
+  setAutoOpenExplorer: (v: boolean) => void;
   routingMode: RoutingMode;
   setRoutingMode: (m: RoutingMode) => void;
   isMounted: boolean;
 }) {
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+
+  async function handleFactoryReset() {
+    if (resetBusy) return;
+    setResetBusy(true);
+    setResetError(null);
+    try {
+      await invoke("reset_app_data");
+      Object.keys(localStorage)
+        .filter((k) => k.startsWith("ucloud_"))
+        .forEach((k) => localStorage.removeItem(k));
+      window.location.reload();
+    } catch (e) {
+      setResetError(String(e));
+      setResetBusy(false);
+    }
+  }
+
   return (
     <div className="flex flex-col gap-[14px]">
       <section className="flex items-center justify-between rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-card)] px-[20px] py-[16px]">
@@ -1505,7 +1778,7 @@ function SettingsView(props: {
               Combine Space for Oversized Files (Striping)
             </div>
             <div className="text-[11.5px] text-[var(--text-secondary)]">
-              Off by default · Splits files larger than any single account across multiple drives. Warning: split files can only be opened through ucloud-fs, not on the web.
+              Off by default · Splits files larger than any single account across multiple drives. Warning: split files can only be opened through UcloudFS, not on the web.
             </div>
           </div>
           <ToggleSwitch
@@ -1536,6 +1809,22 @@ function SettingsView(props: {
         <div className="flex items-start justify-between gap-[16px] border-t border-[var(--border-subtle)] pt-[12px]">
           <div>
             <div className="text-[13px] font-medium text-[var(--text-primary)]">
+              Auto-Open Explorer on Mount
+            </div>
+            <div className="text-[11.5px] text-[var(--text-secondary)]">
+              Automatically open your mounted drive in Windows File Explorer when connecting.
+            </div>
+          </div>
+          <ToggleSwitch
+            label="Auto-Open Explorer on Mount"
+            checked={props.autoOpenExplorer}
+            onChange={props.setAutoOpenExplorer}
+          />
+        </div>
+
+        <div className="flex items-start justify-between gap-[16px] border-t border-[var(--border-subtle)] pt-[12px]">
+          <div>
+            <div className="text-[13px] font-medium text-[var(--text-primary)]">
               Upload Routing Policy
             </div>
             <div className="text-[11.5px] text-[var(--text-secondary)]">
@@ -1556,79 +1845,348 @@ function SettingsView(props: {
           </select>
         </div>
       </section>
+
+      <section className="flex items-center justify-between gap-[16px] rounded-[8px] border border-[var(--status-danger)]/40 bg-[var(--bg-card)] px-[20px] py-[16px]">
+        <div>
+          <div className="text-[13px] font-medium text-[var(--text-primary)]">
+            Reset App Data
+          </div>
+          <div className="text-[11.5px] text-[var(--text-secondary)]">
+            Disconnect any mounted drive, erase all saved accounts &amp; preferences, and restart as if freshly downloaded.
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setResetError(null);
+            setShowResetConfirm(true);
+          }}
+          className="shrink-0 cursor-pointer rounded-[6px] border border-[var(--status-danger)] bg-[var(--tint-danger)] px-[12px] py-[6px] text-[12px] font-medium text-[var(--status-danger)] hover:opacity-90"
+        >
+          Format &amp; Reset App
+        </button>
+      </section>
+
+      {showResetConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-[16px]"
+          onClick={() => !resetBusy && setShowResetConfirm(false)}
+        >
+          <div
+            className="flex w-full max-w-[420px] flex-col gap-[12px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] p-[20px] shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+              Format &amp; Reset UcloudFS?
+            </h3>
+            <p className="text-[12.5px] leading-[18px] text-[var(--text-secondary)]">
+              This will disconnect any active virtual drive, delete your local encrypted vault (<code>vault.enc</code>) and saved credentials, clear all app settings, and relaunch the Welcome Setup Wizard. Your <code>.env</code> file will not be touched.
+            </p>
+            {resetError && (
+              <div className="rounded-[6px] border border-[var(--status-danger)] bg-[var(--tint-danger)] px-[10px] py-[6px] text-[11.5px] text-[var(--status-danger)]">
+                {resetError}
+              </div>
+            )}
+            <div className="flex justify-end gap-[8px] pt-[4px]">
+              <button
+                type="button"
+                disabled={resetBusy}
+                onClick={() => setShowResetConfirm(false)}
+                className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[12px] py-[6px] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={resetBusy}
+                onClick={handleFactoryReset}
+                className="cursor-pointer rounded-[6px] bg-[var(--status-danger)] px-[14px] py-[6px] text-[12px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+              >
+                {resetBusy ? "Resetting..." : "Confirm Format & Reset"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="flex items-center justify-between px-[4px] text-[11.5px] text-[var(--text-muted)]">
+        <span>UcloudFS · Created by {CREATOR_NAME}</span>
+        <button
+          type="button"
+          onClick={() => invoke("open_external_url", { url: REPO_URL })}
+          className="cursor-pointer text-[var(--accent-primary)] hover:underline"
+        >
+          Official GitHub Repository
+        </button>
+      </div>
     </div>
   );
 }
 
-function WelcomeModal(props: {
+function WelcomeWizardModal(props: {
+  step: 1 | 2 | 3;
+  setStep: (s: 1 | 2 | 3) => void;
+  deps: DependencyStatus | null;
+  depsBusy: boolean;
+  onRefreshDeps: () => void;
+  onOpenExternal: (url: string) => void;
+  accountsCount: number;
+  isMounted: boolean;
   driveLetter: string;
-  onGetStarted: () => void;
+  setDriveLetter: (v: string) => void;
+  volumeLabel: string;
+  setVolumeLabel: (v: string) => void;
+  onConnectAccount: () => void;
+  onFinish: () => void;
   onOpenHelp: () => void;
 }) {
+  const letters = "DEFGHIJKLMNOPQRSTUVWXYZ".split("").map((l) => `${l}:`);
+  const winfspOk = props.deps?.winfsp_installed ?? false;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-[16px]"
-      onClick={props.onGetStarted}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-[16px]"
+      onClick={props.onFinish}
     >
       <div
-        className="flex w-full max-w-[460px] flex-col gap-[14px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-card)] p-[20px] shadow-xl"
+        className="flex w-full max-w-[580px] flex-col gap-[16px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-panel)] px-[26px] py-[24px] shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Header */}
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-[10px]">
-            <img src={logoMark} alt="ucloud-fs" className="h-[28px] w-[28px]" />
+          <div className="flex items-center gap-[12px]">
+            <img src={logoMark} alt="UcloudFS" className="h-[46px] w-[46px]" />
             <div>
-              <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
-                Welcome to ucloud-fs v3.0
+              <h2 className="text-[16px] font-semibold leading-[22px] text-[var(--text-primary)]">
+                Welcome to UcloudFS
               </h2>
-              <p className="text-[11.5px] text-[var(--text-secondary)]">
-                Unified Multi-Cloud Virtual Drive
+              <p className="text-[11.5px] leading-[16px] text-[var(--text-secondary)]">
+                Merge your cloud storage into one native Windows drive · Created by {CREATOR_NAME}
               </p>
             </div>
           </div>
           <button
             type="button"
-            aria-label="Close"
-            onClick={props.onGetStarted}
+            aria-label="Skip Setup"
+            onClick={props.onFinish}
             className="cursor-pointer rounded px-[6px] py-[2px] text-[14px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
           >
             ×
           </button>
         </div>
 
-        <p className="text-[12.5px] leading-[18px] text-[var(--text-secondary)]">
-          ucloud-fs combines your cloud storage accounts into one local Windows drive (default {props.driveLetter || "X:"}) with zero permanent disk caching.
-        </p>
+        {/* 3-Step Pill Bar */}
+        <div className="flex flex-wrap gap-[8px]">
+          {(
+            [
+              [1, "1. WinFsp & Dependencies"],
+              [2, "2. Connect Accounts"],
+              [3, "3. Pick Drive Letter"],
+            ] as const
+          ).map(([num, label]) => {
+            const active = props.step === num;
+            return (
+              <button
+                key={num}
+                type="button"
+                onClick={() => props.setStep(num)}
+                className={`cursor-pointer rounded-full px-[11px] py-[5px] text-[11px] leading-[16px] ${
+                  active
+                    ? "bg-[var(--tint-accent)] font-medium text-[var(--accent-primary)]"
+                    : "border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
 
-        <ul className="flex flex-col gap-[6px] rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-[12px] text-[12px] text-[var(--text-primary)]">
-          <li>• <strong>Unified Drive:</strong> Mount Google Drive, OneDrive, Dropbox, and S3 into one folder tree.</li>
-          <li>• <strong>Zero Disk Cache:</strong> Streams reads and writes through a bounded RAM buffer.</li>
-          <li>• <strong>Smart Routing:</strong> Choose Most Free, Round-Robin, or Custom Priority uploads.</li>
-          <li>• <strong>20 MiB+ Striping:</strong> Optionally split large uploads across multiple accounts.</li>
-        </ul>
+        {/* Step Content */}
+        {props.step === 1 && (
+          <div className="flex flex-col gap-[12px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-card)] p-[18px]">
+            <div className="flex items-center justify-between gap-[10px]">
+              <div className="flex items-center gap-[8px]">
+                {winfspOk ? (
+                  <img src={iconCheck} alt="OK" className="h-[16px] w-[16px]" />
+                ) : (
+                  <span className="inline-block h-[10px] w-[10px] rounded-full bg-[var(--status-danger)]" />
+                )}
+                <span className="text-[14px] font-semibold text-[var(--text-primary)]">
+                  {props.deps === null
+                    ? "Checking Windows Dependencies..."
+                    : winfspOk
+                      ? "WinFsp Virtual Drive Driver Detected"
+                      : "WinFsp Required to Mount Drive"}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={props.depsBusy}
+                onClick={props.onRefreshDeps}
+                className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[10px] py-[4px] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                {props.depsBusy ? "Checking..." : "Re-check"}
+              </button>
+            </div>
 
-        <div className="flex justify-end gap-[8px] pt-[2px]">
-          <button
-            type="button"
-            onClick={props.onOpenHelp}
-            className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[12px] py-[7px] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          >
-            Open Help Guide
-          </button>
-          <button
-            type="button"
-            onClick={props.onGetStarted}
-            className="cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[14px] py-[7px] text-[12px] font-medium text-white hover:opacity-90"
-          >
-            Get Started
-          </button>
+            <p className="text-[12.5px] leading-[18px] text-[var(--text-secondary)]">
+              {winfspOk
+                ? "Your PC can mount cloud drives directly into File Explorer without filling your SSD with cached copies."
+                : "Download and install WinFsp (v2.0+) to mount your unified cloud pool as a native Windows drive letter."}
+            </p>
+
+            <div className="flex flex-wrap items-center justify-between gap-[8px] rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-shell)] px-[12px] py-[10px] text-[11.5px]">
+              <div className="text-[var(--text-secondary)]">
+                <strong className="text-[var(--text-primary)]">WebView2 Runtime:</strong> Active ·{" "}
+                <strong className="text-[var(--text-primary)]">WinFsp:</strong>{" "}
+                {winfspOk ? "Installed" : "Not detected"}
+              </div>
+              <div className="flex gap-[8px]">
+                <button
+                  type="button"
+                  onClick={() => props.onOpenExternal(WINFSP_DOWNLOAD_URL)}
+                  className="cursor-pointer rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-[10px] py-[5px] text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+                >
+                  Download WinFsp
+                </button>
+                <button
+                  type="button"
+                  onClick={() => props.onOpenExternal(WEBVIEW2_DOWNLOAD_URL)}
+                  className="cursor-pointer rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-[10px] py-[5px] text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+                >
+                  Download WebView2
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {props.step === 2 && (
+          <div className="flex flex-col gap-[12px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-card)] p-[18px]">
+            <div className="text-[14px] font-semibold text-[var(--text-primary)]">
+              Connect Your Cloud Storage Accounts
+            </div>
+            <p className="text-[12.5px] leading-[18px] text-[var(--text-secondary)]">
+              Link Google Drive, OneDrive, Dropbox, or any S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, Backblaze B2). You currently have{" "}
+              <strong className="text-[var(--text-primary)]">{props.accountsCount}</strong> account(s) linked.
+            </p>
+            <div className="flex items-center justify-between gap-[10px] rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-shell)] px-[12px] py-[10px]">
+              <span className="text-[11.5px] text-[var(--text-secondary)]">
+                {props.isMounted
+                  ? "Drive is currently mounted; disconnect before adding more accounts."
+                  : "Opens the Accounts tab so you can sign in and return here."}
+              </span>
+              <button
+                type="button"
+                disabled={props.isMounted}
+                onClick={props.onConnectAccount}
+                className="shrink-0 cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[12px] py-[6px] text-[12px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                + Connect Account
+              </button>
+            </div>
+          </div>
+        )}
+
+        {props.step === 3 && (
+          <div className="flex flex-col gap-[12px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-card)] p-[18px]">
+            <div className="text-[14px] font-semibold text-[var(--text-primary)]">
+              Choose Drive Letter &amp; Volume Label
+            </div>
+            <p className="text-[12.5px] leading-[18px] text-[var(--text-secondary)]">
+              Pick the Windows drive letter where your unified cloud pool will appear in File Explorer.
+            </p>
+            <div className="grid grid-cols-2 gap-[12px]">
+              <label className="flex flex-col gap-[4px] text-[11.5px] text-[var(--text-secondary)]">
+                <span>Drive Letter</span>
+                <select
+                  value={props.driveLetter}
+                  disabled={props.isMounted}
+                  onChange={(e) => props.setDriveLetter(e.target.value)}
+                  className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[10px] py-[7px] text-[12.5px] text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  {letters.map((l) => (
+                    <option key={l} value={l}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-[4px] text-[11.5px] text-[var(--text-secondary)]">
+                <span>Volume Label</span>
+                <input
+                  type="text"
+                  value={props.volumeLabel}
+                  disabled={props.isMounted}
+                  onChange={(e) => props.setVolumeLabel(e.target.value)}
+                  className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[10px] py-[7px] text-[12.5px] text-[var(--text-primary)] disabled:opacity-50"
+                />
+              </label>
+            </div>
+          </div>
+        )}
+
+        {/* Footer */}
+        <div className="flex items-center justify-between gap-[10px] pt-[2px]">
+          <div className="flex items-center gap-[10px] text-[11px] text-[var(--text-muted)]">
+            <span>Step {props.step} of 3</span>
+            <span>·</span>
+            <button
+              type="button"
+              onClick={() => props.onOpenExternal(REPO_URL)}
+              className="cursor-pointer text-[var(--accent-primary)] hover:underline"
+            >
+              GitHub Repo
+            </button>
+          </div>
+          <div className="flex gap-[8px]">
+            <button
+              type="button"
+              onClick={props.onOpenHelp}
+              className="cursor-pointer rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-[12px] py-[7px] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              Help Guide
+            </button>
+            {props.step > 1 && (
+              <button
+                type="button"
+                onClick={() => props.setStep((props.step - 1) as 1 | 2 | 3)}
+                className="cursor-pointer rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-[12px] py-[7px] text-[12px] text-[var(--text-primary)]"
+              >
+                ← Back
+              </button>
+            )}
+            {props.step < 3 ? (
+              <button
+                type="button"
+                onClick={() => props.setStep((props.step + 1) as 1 | 2 | 3)}
+                className="cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[14px] py-[7px] text-[12px] font-medium text-white hover:opacity-90"
+              >
+                Continue →
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={props.onFinish}
+                className="cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[14px] py-[7px] text-[12px] font-medium text-white hover:opacity-90"
+              >
+                Finish &amp; Launch
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>
   );
 }
 
-function HelpModal(props: { driveLetter: string; onClose: () => void }) {
+function HelpModal(props: {
+  driveLetter: string;
+  onRunWizard: () => void;
+  onOpenExternal: (url: string) => void;
+  onClose: () => void;
+}) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-[16px]"
@@ -1640,9 +2198,9 @@ function HelpModal(props: { driveLetter: string; onClose: () => void }) {
       >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-[10px]">
           <div className="flex items-center gap-[8px]">
-            <img src={logoMark} alt="ucloud-fs" className="h-[22px] w-[22px]" />
+            <img src={logoMark} alt="UcloudFS" className="h-[22px] w-[22px]" />
             <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-              ucloud-fs Guide &amp; Capabilities
+              UcloudFS Guide &amp; Capabilities
             </h2>
           </div>
           <button
@@ -1679,14 +2237,34 @@ function HelpModal(props: { driveLetter: string; onClose: () => void }) {
           </ul>
         </section>
 
-        <div className="flex justify-end">
-          <button
-            type="button"
-            onClick={props.onClose}
-            className="cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[14px] py-[6px] text-[12px] font-medium text-white hover:opacity-90"
-          >
-            Done
-          </button>
+        <div className="flex items-center justify-between gap-[10px]">
+          <div className="flex items-center gap-[8px] text-[11px] text-[var(--text-muted)]">
+            <span>Created by {CREATOR_NAME}</span>
+            <span>·</span>
+            <button
+              type="button"
+              onClick={() => props.onOpenExternal(REPO_URL)}
+              className="cursor-pointer text-[var(--accent-primary)] hover:underline"
+            >
+              GitHub Repository
+            </button>
+          </div>
+          <div className="flex gap-[8px]">
+            <button
+              type="button"
+              onClick={props.onRunWizard}
+              className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[12px] py-[6px] text-[12px] text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+            >
+              Run Setup Wizard
+            </button>
+            <button
+              type="button"
+              onClick={props.onClose}
+              className="cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[14px] py-[6px] text-[12px] font-medium text-white hover:opacity-90"
+            >
+              Done
+            </button>
+          </div>
         </div>
       </div>
     </div>

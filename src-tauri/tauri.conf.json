@@ -12,13 +12,26 @@
   "app": {
     "windows": [
       {
-        "title": "ucloud-fs",
+        "label": "main",
+        "title": "UcloudFS",
         "width": 960,
         "height": 640,
         "minWidth": 820,
         "minHeight": 560,
         "decorations": false,
         "resizable": true
+      },
+      {
+        "label": "tray",
+        "title": "UcloudFS Tray",
+        "url": "index.html?view=tray",
+        "width": 380,
+        "height": 500,
+        "decorations": false,
+        "visible": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "resizable": false
       }
     ],
     "security": {

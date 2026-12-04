@@ -1,8 +1,8 @@
-# Software Requirements Document (SRD): `ucloud-fs`
+# Software Requirements Document (SRD): `UcloudFS`
 
-**Version:** 3.0.1  
-**Date:** 2026-11-30  
-**Status:** v3.0.1 Released Baseline (CLI + Tauri 2 Command Deck) + Extended Roadmap
+**Version:** 3.0.4  
+**Date:** 2026-12-04  
+**Status:** v3.0.4 Released Baseline (Standalone MSVC CLI + Tauri 2 Command Deck) + Extended Roadmap
 
 ---
 
@@ -114,8 +114,8 @@ Requirements are tagged as **`[v3.0.1 Implemented]`** or **`[Future Scope]`**.
 - **FR-6.2 `[v3.0.1 Implemented]` Filtered Activity Feed:** `AppState.events` (100-entry ring buffer) logs mounts, syncs, writes, and `"Accessed <path>"` events only when `UcloudFsDriver::read()` observes genuine file reads (`> 64 KiB` or EOF for smaller files, with 15s per-inode cooldown).
 
 ### FR-7: Desktop GUI & System Tray Application (`ucloud-fs-desktop`)
-- **FR-7.1 `[v3.0.1 Implemented]` System Tray Integration:** Hide-on-close while mounted with `Show Command Deck` and `Quit ucloud-fs` menu actions and custom Figma app/tray icon (`icon.ico`, `icon.png`).
-- **FR-7.2 `[v3.0.1 Implemented]` Command Deck Views:** Four primary tabs (`Drive`, `Accounts`, `Activity`, `Settings`), Unified Pool Capacity bar with visible minimum widths for non-empty accounts, Settings `<select>` routing policy dropdown, Light/Dark themes, first-launch **Welcome** modal (`ucloud_welcomed`), and titlebar `?` **Help** modal documenting GUI usage and CLI-only capabilities.
+- **FR-7.1 `[v3.0.4 Implemented]` System Tray Integration & Single-Instance Lock:** Always hide `"main"` to tray on close, provide a `380×500` Tray Flyout (`TrayFlyout.tsx`) on left-click with DPI-scaled work-area clamping, right-click menu (`Show Command Deck`, `Quit UcloudFS`), and a Windows Named Pipe single-instance lock (`\\.\pipe\ucloud-fs-desktop-wakeup`).
+- **FR-7.2 `[v3.0.4 Implemented]` Command Deck Views & Onboarding:** Four primary tabs (`Drive`, `Accounts`, `Activity`, `Settings`), Unified Pool Capacity bar, per-provider Remember Me (`ucloud_oauth_saved`), **Copy Log** in Activity, **Auto-Open Explorer on Mount** and **Format & Reset App** (`reset_app_data`) in Settings, 3-step first-launch **Welcome Wizard** (`ucloud_welcomed_v3` with live WinFsp detection & dependency download links), and titlebar `?` **Help** modal.
 
 ### FR-8: CLI Interface (`ucloud-fs.exe`)
 - **`[v3.0.1 Implemented]`:** Supports `login`, `add-account`, `set-credentials`, `status`, `mount` (`--auto-chunk`, `--volume-label`), `remove-account`, `clear-accounts`, `prune-accounts`, `test-live`, and `help`.

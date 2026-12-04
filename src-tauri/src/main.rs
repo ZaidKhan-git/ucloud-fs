@@ -1,15 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::{HashSet, VecDeque};
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, PhysicalPosition, State};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -96,6 +97,7 @@ struct AppState {
     refresh_lock: tokio::sync::Mutex<()>,
     oauth_cancel: Mutex<Option<(u64, watch::Sender<bool>)>>,
     next_oauth_id: AtomicU64,
+    last_tray_blur: Mutex<Option<Instant>>,
 }
 
 impl AppState {
@@ -107,6 +109,7 @@ impl AppState {
             refresh_lock: tokio::sync::Mutex::new(()),
             oauth_cancel: Mutex::new(None),
             next_oauth_id: AtomicU64::new(1),
+            last_tray_blur: Mutex::new(None),
         }
     }
 }
@@ -758,12 +761,19 @@ async fn mount_drive(
     Ok(())
 }
 
-#[tauri::command]
-async fn unmount_drive(state: State<'_, AppState>) -> Result<(), String> {
+async fn stop_mount(state: &AppState) -> Option<String> {
     if let Some(rt) = state.mount.lock().await.take() {
         rt.poll_handle.abort();
         let _ = rt.shutdown_tx.send(());
-        push_event(&state.events, format!("Unmounted Drive {}", rt.drive_letter));
+        return Some(rt.drive_letter);
+    }
+    None
+}
+
+#[tauri::command]
+async fn unmount_drive(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(letter) = stop_mount(&state).await {
+        push_event(&state.events, format!("Unmounted Drive {letter}"));
     }
     Ok(())
 }
@@ -1000,9 +1010,7 @@ async fn add_account(
         url_encode(&csrf),
         url_encode(&pkce.challenge),
     );
-    let _ = tokio::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", &auth_url])
-        .spawn();
+    let _ = launch_browser_url(&auth_url);
 
     let code = tokio::select! {
         res = capture_loopback_code(listener, &csrf, Duration::from_secs(300)) => {
@@ -1168,6 +1176,121 @@ async fn add_s3_account(
     Ok(account_id)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct DependencyStatus {
+    winfsp_installed: bool,
+    winfsp_path: Option<String>,
+}
+
+fn launch_browser_url(url: &str) -> Result<(), String> {
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()
+        .map_err(|e| format!("Failed to open browser: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn check_dependencies() -> DependencyStatus {
+    let candidates = [
+        r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll",
+        r"C:\Program Files\WinFsp\bin\winfsp-x64.dll",
+    ];
+    for p in candidates {
+        if std::path::Path::new(p).exists() {
+            return DependencyStatus {
+                winfsp_installed: true,
+                winfsp_path: Some(p.to_string()),
+            };
+        }
+    }
+    DependencyStatus {
+        winfsp_installed: false,
+        winfsp_path: None,
+    }
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    const ALLOWED_URLS: &[&str] = &[
+        "https://winfsp.dev/rel/",
+        "https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section",
+        "https://github.com/ZaidKhan-git/ucloud-fs",
+    ];
+    if !ALLOWED_URLS.contains(&url.as_str()) {
+        return Err("Blocked unrecognized external URL".to_string());
+    }
+    launch_browser_url(&url)
+}
+
+#[tauri::command]
+fn show_command_deck(app: tauri::AppHandle, tab: Option<String>) -> Result<(), String> {
+    if let Some(tray_win) = app.get_webview_window("tray") {
+        let _ = tray_win.hide();
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_focus();
+        let _ = w.set_always_on_top(false);
+    }
+    if let Some(target_tab) = tab {
+        let _ = app.emit_to("main", "navigate-tab", target_tab);
+    }
+    Ok(())
+}
+
+fn toggle_tray_flyout(app: &tauri::AppHandle, click_pos: PhysicalPosition<f64>) {
+    let Some(tray_win) = app.get_webview_window("tray") else {
+        return;
+    };
+    if tray_win.is_visible().unwrap_or(false) {
+        let _ = tray_win.hide();
+        return;
+    }
+    let st: State<'_, AppState> = app.state();
+    if let Ok(guard) = st.last_tray_blur.lock()
+        && let Some(t) = *guard
+        && t.elapsed() < Duration::from_millis(250)
+    {
+        return;
+    }
+
+    let monitor = tray_win
+        .available_monitors()
+        .ok()
+        .and_then(|ms| {
+            ms.into_iter().find(|m| {
+                let pos = m.position();
+                let sz = m.size();
+                let x = click_pos.x as i32;
+                let y = click_pos.y as i32;
+                x >= pos.x && x < pos.x + sz.width as i32 && y >= pos.y && y < pos.y + sz.height as i32
+            })
+        })
+        .or_else(|| tray_win.primary_monitor().ok().flatten());
+
+    if let Some(m) = monitor {
+        let scale = m.scale_factor();
+        let win_w = (380.0 * scale).round() as i32;
+        let win_h = (500.0 * scale).round() as i32;
+        let gap = (8.0 * scale).round() as i32;
+        let work = m.work_area();
+        let min_x = work.position.x;
+        let max_x = (work.position.x + work.size.width as i32 - win_w).max(min_x);
+        let min_y = work.position.y;
+        let max_y = (work.position.y + work.size.height as i32 - win_h).max(min_y);
+        let target_x = (click_pos.x as i32 - win_w / 2).clamp(min_x, max_x);
+        let target_y = (click_pos.y as i32 - win_h - gap).clamp(min_y, max_y);
+        let _ = tray_win.set_position(PhysicalPosition::new(target_x, target_y));
+    }
+
+    let _ = tray_win.show();
+    let _ = tray_win.set_focus();
+    let _ = app.emit_to("tray", "tray-shown", ());
+}
+
 #[tauri::command]
 async fn remove_account(state: State<'_, AppState>, email: String) -> Result<(), String> {
     let mut creds = load_vault_creds()?;
@@ -1178,33 +1301,151 @@ async fn remove_account(state: State<'_, AppState>, email: String) -> Result<(),
     Ok(())
 }
 
+#[tauri::command]
+async fn reset_app_data(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut g) = state.oauth_cancel.lock()
+        && let Some((_, tx)) = g.take()
+    {
+        let _ = tx.send(true);
+    }
+    let _ = stop_mount(&state).await;
+    let _refresh_guard = state.refresh_lock.lock().await;
+
+    let files_to_wipe = [
+        VAULT_FILE,
+        "client_credentials.json",
+        "ucloud_credentials_onedrive.json",
+        "ucloud_credentials_dropbox.json",
+        "ucloud_credentials_s3.json",
+    ];
+    for file in files_to_wipe {
+        match std::fs::remove_file(file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to remove {file}: {e}")),
+        }
+    }
+
+    state
+        .cached_accounts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state
+        .events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    Ok(())
+}
+
+const SINGLE_INSTANCE_PIPE: &str = r"\\.\pipe\ucloud-fs-desktop-wakeup";
+
+fn start_single_instance_guard() -> Option<Arc<OnceLock<tauri::AppHandle>>> {
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+    let app_cell = Arc::new(OnceLock::<tauri::AppHandle>::new());
+    let thread_cell = Arc::clone(&app_cell);
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            let _ = tx.send(true);
+            return;
+        };
+        rt.block_on(async move {
+            match ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(SINGLE_INSTANCE_PIPE)
+            {
+                Ok(mut server) => {
+                    let _ = tx.send(true);
+                    loop {
+                        if server.connect().await.is_err() {
+                            break;
+                        }
+                        // Create the next pipe instance before dropping the connected one
+                        let next_server = ServerOptions::new().create(SINGLE_INSTANCE_PIPE);
+                        if let Some(app) = thread_cell.get() {
+                            let _ = show_command_deck(app.clone(), None);
+                        }
+                        match next_server {
+                            Ok(s) => server = s,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::AlreadyExists
+                    ) =>
+                {
+                    for _ in 0..15 {
+                        match ClientOptions::new().open(SINGLE_INSTANCE_PIPE) {
+                            Ok(_) => break,
+                            Err(ce) if ce.raw_os_error() == Some(231) => {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = tx.send(false);
+                }
+                Err(_) => {
+                    let _ = tx.send(true);
+                }
+            }
+        });
+    });
+
+    if rx.recv().unwrap_or(true) {
+        Some(app_cell)
+    } else {
+        None
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt::init();
 
+    let Some(app_cell) = start_single_instance_guard() else {
+        return;
+    };
+
     tauri::Builder::default()
         .manage(AppState::new())
-        .setup(|app| {
+        .setup(move |app| {
+            let _ = app_cell.set(app.handle().clone());
             let show_i = MenuItem::with_id(app, "show", "Show Command Deck", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Quit ucloud-fs", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit UcloudFS", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("ucloud-fs Command Deck")
+                .tooltip("UcloudFS Command Deck")
+                .on_tray_icon_event(|tray_icon, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        position,
+                        ..
+                    } = event
+                    {
+                        toggle_tray_flyout(tray_icon.app_handle(), position);
+                    }
+                })
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                        let _ = show_command_deck(app.clone(), None);
                     }
                     "quit" => {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let st: State<'_, AppState> = app_handle.state();
-                            if let Some(rt) = st.mount.lock().await.take() {
-                                rt.poll_handle.abort();
-                                let _ = rt.shutdown_tx.send(());
-                            }
+                            let _ = stop_mount(&st).await;
                             app_handle.exit(0);
                         });
                     }
@@ -1213,21 +1454,26 @@ fn main() {
             if let Some(ic) = app.default_window_icon().cloned() {
                 tray = tray.icon(ic);
             }
-            let _tray = tray.build(app)?;
+            let tray_handle = tray.build(app)?;
+            app.manage(tray_handle);
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle().clone();
-                let is_mounted = tauri::async_runtime::block_on(async {
-                    let st: State<'_, AppState> = app.state();
-                    let g = st.mount.lock().await;
-                    g.is_some()
-                });
-                if is_mounted {
-                    api.prevent_close();
+            if window.label() == "tray" {
+                if let tauri::WindowEvent::Focused(false) = event {
+                    let st: State<'_, AppState> = window.state();
+                    if let Ok(mut g) = st.last_tray_blur.lock() {
+                        *g = Some(Instant::now());
+                    }
                     let _ = window.hide();
                 }
+                return;
+            }
+            if window.label() == "main"
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                api.prevent_close();
+                let _ = window.hide();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1241,6 +1487,10 @@ fn main() {
             add_s3_account,
             cancel_oauth,
             remove_account,
+            check_dependencies,
+            open_external_url,
+            show_command_deck,
+            reset_app_data,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

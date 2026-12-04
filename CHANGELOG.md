@@ -1,8 +1,23 @@
 # Changelog
 
-All notable changes to `ucloud-fs` are documented in this file.
+All notable changes to `UcloudFS` are documented in this file.
 
-## [3.0.1] - 2026-11-30
+## [3.0.4] - 2026-12-04
+
+### Added
+- **3-Step First-Run Onboarding Wizard (`ui/src/App.tsx`, `src-tauri/src/main.rs`):** Replaced the single-card Welcome modal with a 3-step Setup Wizard (`1. WinFsp & Dependencies` with live `check_dependencies` + **Download WinFsp** / **Download WebView2** buttons via `open_external_url`, `2. Connect Accounts`, `3. Pick Drive Letter`), gated on `ucloud_welcomed_v3` and reopenable from `?` Help.
+- **`380×500` System Tray Flyout & Single-Instance Lock (`ui/src/TrayFlyout.tsx`, `src-tauri/src/main.rs`):** Added a dedicated `"tray"` window (`index.html?view=tray`) with DPI-scaled work-area positioning, 250ms blur-hide debounce, persistent `app.manage(tray_handle)`, always-hide-to-tray on `"main"` close, and a Windows Named Pipe single-instance lock (`\\.\pipe\ucloud-fs-desktop-wakeup`).
+- **Settings Factory Reset (`ui/src/App.tsx`, `src-tauri/src/main.rs`):** Added **Settings → Format & Reset App** (`reset_app_data`) with confirmation modal to unmount, erase `vault.enc` + saved credential JSONs (preserving `.env`), clear `ucloud_*` `localStorage`, and relaunch Step 1 of the Setup Wizard.
+- **Auto-Open Explorer & Copy Activity Log (`ui/src/App.tsx`, `ui/src/TrayFlyout.tsx`):** Added **Auto-Open Explorer on Mount** toggle in Settings (`ucloud_auto_open_explorer`) and a **Copy Log** button in the Activity tab.
+- **Standalone MSVC Build & CI Workflow (`.cargo/config.toml`, `src-tauri/build.rs`, `.github/workflows/release.yml`):** Migrated default target to `x86_64-pc-windows-msvc` with `static_vcruntime` so `WebView2LoaderStatic.lib` and `libvcruntime` link statically into `ucloud-fs-desktop.exe` (zero external DLLs).
+
+### Changed
+- **Per-Provider Remember Me (`ui/src/App.tsx`):** Fixed `handleAddAccount` clearing OAuth credentials after login when `rememberOAuth` is checked, and stored credentials per-provider (`GoogleDrive`, `OneDrive`, `Dropbox`) under `ucloud_oauth_saved`.
+- **Visual Branding (`ui/`, `src-tauri/`, `src/main.rs`):** Updated user-facing titles, tray tooltip/quit label, UI headings, and CLI banners/usage strings to **`UcloudFS`**.
+
+---
+
+## [3.0.1] - 2026-12-04
 
 ### Added
 - **First-Launch Welcome & `?` Help Guide (`ui/src/App.tsx`):** Added an onboarding Welcome modal on first launch (`ucloud_welcomed`) and a titlebar `?` Help modal documenting core workflows and CLI-only capabilities (`UCLOUD_PASSPHRASE` Argon2id + ChaCha20-Poly1305 vault, `mount --auto-chunk`, and direct CLI commands).

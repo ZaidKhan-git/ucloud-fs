@@ -41,6 +41,17 @@ export interface BackendState {
 
 export const POOL_COLORS = ["#3b82f6", "#8b5cf6", "#10b981", "#f59e0b"];
 
+export const CREATOR_NAME = "Khan Zaid";
+export const REPO_URL = "https://github.com/ZaidKhan-git/ucloud-fs";
+export const WINFSP_DOWNLOAD_URL = "https://winfsp.dev/rel/";
+export const WEBVIEW2_DOWNLOAD_URL =
+  "https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section";
+
+export interface DependencyStatus {
+  winfsp_installed: boolean;
+  winfsp_path: string | null;
+}
+
 export function formatGb(bytes: number): string {
   return `${(bytes / 1_073_741_824).toFixed(2)} GB`;
 }

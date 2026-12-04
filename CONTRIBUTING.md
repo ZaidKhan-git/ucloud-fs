@@ -5,7 +5,7 @@ Thank you for contributing to `ucloud-fs`!
 ## Development Prerequisites
 
 - **Windows 10 / 11 (`x86_64`)**
-- **Rust toolchain** (`x86_64-pc-windows-gnu`)
+- **Rust toolchain** (`x86_64-pc-windows-msvc`) + **Visual Studio Build Tools** (Desktop development with C++ / Windows SDK)
 - **Node.js 20+** and **npm**
 - **WinFsp Developer SDK** (v2.0+)
 

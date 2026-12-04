@@ -1,4 +1,4 @@
-# ucloud-fs (v3.0.0)
+# UcloudFS (v3.0.4)
 
 **Multi-Cloud Virtual Filesystem & Tauri 2 Command Deck** for Windows 11 / 10.
 
@@ -8,7 +8,7 @@
 
 ## Key Features
 
-- **Native Windows Drive (`X:\`) + Tauri 2 Command Deck**: Mounts as a real Explorer volume alongside a frameless Windows 11 Command Deck UI (`Drive`, `Accounts`, `Activity`, `Settings`) with Light/Dark themes, a first-launch Welcome guide, a `?` Help modal, Figma app/tray icon branding, and System Tray hide-on-close while mounted.
+- **Native Windows Drive (`X:\`) + Tauri 2 Command Deck**: Mounts as a real Explorer volume alongside a frameless Windows 11 Command Deck UI (`Drive`, `Accounts`, `Activity`, `Settings`) with Light/Dark themes, a 3-step first-launch Setup Wizard (with WinFsp/WebView2 downloaders), a `?` Help modal, Figma app/tray icon branding, a `380×500` System Tray Flyout, and single-instance background wakeup.
 - **Multi-Cloud & S3-Compatible Pooling**:
   - **OAuth Providers**: Google Drive (1-click default app or custom Client ID/Secret with cancellable PKCE loopback), OneDrive, and Dropbox.
   - **S3-Compatible Buckets**: AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, and custom endpoints via SigV4 + `quick-xml`, with automatic `>= 5 MiB` multipart buffering.
@@ -39,7 +39,7 @@
 
 ### 2. Desktop GUI (Recommended)
 
-Run `ucloud-fs-desktop.exe` (or `.\target\x86_64-pc-windows-gnu\release\ucloud-fs-desktop.exe` if built from source):
+Run `ucloud-fs-desktop.exe` (or `.\target\x86_64-pc-windows-msvc\release\ucloud-fs-desktop.exe` if built from source):
 
 1. Open the **Accounts** tab and click **+ Connect** to link Google Drive, OneDrive, Dropbox, or an S3-compatible bucket.
 2. Open the **Settings** tab to choose your drive letter (default `X:`), volume label, theme, and **Upload Routing Policy** (`Most Free`, `Round-Robin`, or `Custom Priority`).
@@ -69,7 +69,7 @@ Run `ucloud-fs-desktop.exe` (or `.\target\x86_64-pc-windows-gnu\release\ucloud-f
 - **Drive:** Mount/unmount your virtual drive, trigger **Sync Now**, view the **Unified Pool Capacity** bar (`Photos · Videos · Docs & Other`), and drag-reorder accounts when using **Custom Priority**.
 - **Accounts:** Connect or remove Google Drive, OneDrive, Dropbox, and S3-compatible buckets (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi), and monitor per-account health. *(Disconnect the drive before adding new accounts.)*
 - **Activity:** Watch real-time mount, sync, upload, and file-access events alongside live **RAM Buffer** usage (`150 MB` ceiling).
-- **Settings:** Configure Drive Letter, Volume Label, Light/Dark theme, **20 MiB Striping**, **High Security** (10-hour auto-lock), and **Upload Routing Policy**.
+- **Settings:** Configure Drive Letter, Volume Label, Light/Dark theme, **Auto-Open Explorer on Mount**, **20 MiB Striping**, **High Security** (10-hour auto-lock), **Upload Routing Policy**, and **Reset App Data** (`Format & Reset App`).
 - **`?` Help Button (Top-Right):** Opens the built-in quick guide anytime.
 
 ---
@@ -108,7 +108,7 @@ Because `ucloud-fs` does not hardcode personal OAuth secrets in the public repos
 ## Building & Testing From Source
 
 Prerequisites:
-- **Rust toolchain** (`x86_64-pc-windows-gnu`)
+- **Rust toolchain** (`x86_64-pc-windows-msvc`) + **Visual Studio Build Tools** (Desktop development with C++ / Windows SDK)
 - **Node.js 20+** and **npm**
 - **WinFsp Developer SDK**
 
@@ -117,7 +117,7 @@ Prerequisites:
 npm --prefix ui install
 npm --prefix ui run build
 
-# 2. Run all unit and integration tests (53 unit + 35 integration tests)
+# 2. Run all unit and integration tests (54 unit + 35 integration tests)
 cargo test -p ucloud-fs
 
 # 3. Build optimized release binaries (CLI + Tauri 2 Desktop)
