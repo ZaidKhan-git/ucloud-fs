@@ -1,5 +1,8 @@
 name: Release Build (Windows MSVC)
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
   push:
@@ -45,10 +48,13 @@ jobs:
           if (Test-Path "target\x86_64-pc-windows-msvc\release\WebView2Loader.dll") {
             throw "WebView2Loader.dll should not be emitted on MSVC static build"
           }
-          $deps = dumpbin /dependents "target\x86_64-pc-windows-msvc\release\ucloud-fs-desktop.exe" | Out-String
-          Write-Host $deps
-          if ($deps -match "WebView2Loader\.dll" -or $deps -match "VCRUNTIME140") {
-            throw "Unexpected runtime DLL dependency found in ucloud-fs-desktop.exe"
+          foreach ($bin in @("ucloud-fs-desktop.exe", "ucloud-fs.exe")) {
+            $deps = dumpbin /dependents "target\x86_64-pc-windows-msvc\release\$bin" | Out-String
+            Write-Host "=== $bin ==="
+            Write-Host $deps
+            if ($deps -match "WebView2Loader\.dll" -or $deps -match "VCRUNTIME140") {
+              throw "Unexpected runtime DLL dependency found in $bin"
+            }
           }
 
       - name: Upload release executables
@@ -58,3 +64,31 @@ jobs:
           path: |
             target/x86_64-pc-windows-msvc/release/ucloud-fs-desktop.exe
             target/x86_64-pc-windows-msvc/release/ucloud-fs.exe
+
+      - name: Generate SHA256SUMS.txt
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $dir = "target/x86_64-pc-windows-msvc/release"
+          $lines = foreach ($bin in @("ucloud-fs-desktop.exe", "ucloud-fs.exe")) {
+            $hash = (Get-FileHash "$dir/$bin" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $bin"
+          }
+          $lines | Set-Content -Path "$dir/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            target/x86_64-pc-windows-msvc/release/ucloud-fs-desktop.exe
+            target/x86_64-pc-windows-msvc/release/ucloud-fs.exe
+            target/x86_64-pc-windows-msvc/release/SHA256SUMS.txt
+
+      - name: Trigger Vercel Deploy Hook
+        if: env.VERCEL_DEPLOY_HOOK_URL != '' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+        shell: bash
+        run: curl -fsS -X POST "$VERCEL_DEPLOY_HOOK_URL"

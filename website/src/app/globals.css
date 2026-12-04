@@ -1,0 +1,62 @@
+@import "tailwindcss";
+
+/* Azure Mono theme tokens (https://21st.dev/@serafimcloud/themes/azure-mono) */
+:root,
+[data-theme="light"] {
+  --bg-shell: #fcfcfc;
+  --bg-panel: #fafafa;
+  --bg-card: #fafafa;
+  --bg-elevated: #ffffff;
+  --border-subtle: #e7e4e4;
+  --border-strong: rgba(46, 106, 255, 0.45);
+  --text-primary: #0e142b;
+  --text-secondary: #4a5168;
+  --text-muted: #6b7280;
+  --accent-primary: #2e67ff;
+  --status-success: #15803d;
+  --status-warning: #b45309;
+  --status-danger: #ff6c35;
+  --tint-success: #ecfdf5;
+  --tint-warning: #fffbeb;
+  --tint-danger: #fff1eb;
+  --tint-accent: #eef3ff;
+  --tint-neutral: #f4f5f7;
+  --radius: 1.3rem;
+}
+
+[data-theme="dark"] {
+  --bg-shell: #000000;
+  --bg-panel: #0f0f0f;
+  --bg-card: #0f0f0f;
+  --bg-elevated: #181818;
+  --border-subtle: #26272e;
+  --border-strong: rgba(46, 106, 255, 0.45);
+  --text-primary: #ffffff;
+  --text-secondary: #a1a5b3;
+  --text-muted: #7b7e8c;
+  --accent-primary: #2b65ff;
+  --status-success: #22c55e;
+  --status-warning: #f59e0b;
+  --status-danger: #ff6c35;
+  --tint-success: #0d2417;
+  --tint-warning: #261c0f;
+  --tint-danger: #2c150c;
+  --tint-accent: #000e39;
+  --tint-neutral: #181818;
+  --radius: 1.3rem;
+}
+
+@theme inline {
+  --font-sans: var(--font-open-sans), "Open Sans", system-ui, -apple-system, sans-serif;
+  --font-serif: Georgia, Cambria, "Times New Roman", Times, serif;
+  --font-mono: Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+html,
+body {
+  background: var(--bg-shell);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  letter-spacing: 0em;
+  scroll-behavior: smooth;
+}
