@@ -26,8 +26,8 @@ export function CopyHashButton({ sha256, filename }: { sha256: string | null; fi
   };
 
   return (
-    <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-shell)] px-3 py-2 font-mono text-[11px] text-[var(--text-secondary)]">
-      <span className="truncate" title={sha256}>
+    <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-shell)] px-3 py-2 font-mono text-[11px] text-[var(--text-secondary)]">
+      <span className="min-w-0 truncate" title={sha256}>
         SHA-256: {sha256.slice(0, 12)}...{sha256.slice(-8)} · Get-FileHash {filename}
       </span>
       <button

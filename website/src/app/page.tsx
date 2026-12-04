@@ -20,11 +20,11 @@ export default async function HomePage() {
         {" · "}Windows 10 / 11 (x64){" · "}MIT Open Source
       </div>
 
-      <div className="mx-auto max-w-6xl space-y-24 px-4 pt-14 sm:px-6 sm:pt-20">
+      <div className="mx-auto max-w-6xl space-y-14 px-4 pt-8 sm:space-y-24 sm:px-6 sm:pt-20">
         {/* 1. Left-Aligned Editorial Hero + Framed Product Stage */}
-        <section className="space-y-10">
-          <div className="max-w-2xl space-y-5">
-            <h1 className="text-4xl font-medium tracking-tight text-[var(--text-primary)] sm:text-5xl sm:leading-[1.12]">
+        <section className="space-y-8 sm:space-y-10">
+          <div className="max-w-2xl space-y-4 sm:space-y-5">
+            <h1 className="text-3xl font-medium tracking-tight text-[var(--text-primary)] sm:text-5xl sm:leading-[1.12]">
               Built to unify every cloud into one native{" "}
               <span className="font-serif italic text-[var(--accent-primary)]">X:\</span> drive.
             </h1>
@@ -33,26 +33,28 @@ export default async function HomePage() {
               Tauri 2 Command Deck, zero local disk cache, and a 150 MB RAM ceiling.
             </p>
 
-            <div className="flex flex-wrap items-center gap-3 pt-1">
-              <ShatterDownloadButton className="cursor-pointer rounded-full bg-[var(--accent-primary)] px-6 py-2.5 text-sm font-semibold text-white transition-opacity hover:opacity-90">
+            <div className="flex flex-col gap-2.5 pt-1 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
+              <ShatterDownloadButton className="w-full cursor-pointer rounded-full bg-[var(--accent-primary)] px-6 py-3 text-center text-sm font-semibold text-white transition-opacity hover:opacity-90 sm:w-auto sm:py-2.5">
                 Download for Windows
               </ShatterDownloadButton>
 
-              <Link
-                href="/docs"
-                className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-5 py-2.5 text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
-              >
-                Quick Start &amp; Docs →
-              </Link>
+              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
+                <Link
+                  href="/docs"
+                  className="flex-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-4 py-2.5 text-center text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] sm:flex-none sm:px-5"
+                >
+                  Quick Start &amp; Docs →
+                </Link>
 
-              <a
-                href={REPO_URL}
-                target="_blank"
-                rel="noreferrer"
-                className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-4 py-2.5 text-sm font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-              >
-                ★ Star on GitHub{release.starsCount > 0 ? ` (${release.starsCount})` : ""}
-              </a>
+                <a
+                  href={REPO_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-4 py-2.5 text-center text-sm font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] sm:flex-none"
+                >
+                  ★ Star on GitHub{release.starsCount > 0 ? ` (${release.starsCount})` : ""}
+                </a>
+              </div>
             </div>
           </div>
 

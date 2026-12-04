@@ -17,9 +17,9 @@ export default async function DownloadPage() {
     : "Latest Release";
 
   return (
-    <div className="mx-auto max-w-6xl space-y-8 px-4 py-12 sm:px-6">
+    <div className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:space-y-8 sm:px-6 sm:py-12">
       {/* Header + GitHub Star CTA */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-3xl font-extrabold tracking-tight text-[var(--text-primary)] sm:text-4xl">
             Download UcloudFS
@@ -34,7 +34,7 @@ export default async function DownloadPage() {
           href={REPO_URL}
           target="_blank"
           rel="noreferrer"
-          className="rounded-xl bg-[#238636] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#2ea043]"
+          className="w-full rounded-xl bg-[#238636] px-5 py-3 text-center text-sm font-semibold text-white transition-colors hover:bg-[#2ea043] sm:w-auto"
         >
           ★ Star us on GitHub
           {release.starsCount > 0 ? ` (${release.starsCount})` : ""}

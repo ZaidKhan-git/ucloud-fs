@@ -11,18 +11,18 @@ const SECTIONS = [
 
 export default function DocsPage() {
   return (
-    <div className="mx-auto grid max-w-6xl gap-8 px-4 py-12 sm:px-6 lg:grid-cols-[240px_1fr]">
+    <div className="mx-auto grid max-w-6xl gap-6 px-4 py-8 sm:gap-8 sm:px-6 sm:py-12 lg:grid-cols-[240px_1fr]">
       {/* Sidebar */}
       <aside className="h-fit rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 lg:sticky lg:top-20">
-        <p className="mb-3 font-mono text-[11px] font-bold tracking-wider text-[var(--text-muted)]">
+        <p className="mb-2.5 font-mono text-[11px] font-bold tracking-wider text-[var(--text-muted)]">
           DOCUMENTATION
         </p>
-        <nav className="flex flex-col gap-2 text-sm">
+        <nav className="flex flex-row flex-wrap gap-2 text-xs sm:text-sm lg:flex-col">
           {SECTIONS.map((s) => (
             <a
               key={s.href}
               href={s.href}
-              className="text-[var(--text-secondary)] transition-colors hover:text-[var(--accent-primary)]"
+              className="rounded-md bg-[var(--bg-card)] px-2.5 py-1.5 text-[var(--text-secondary)] transition-colors hover:text-[var(--accent-primary)] lg:bg-transparent lg:px-0 lg:py-0"
             >
               {s.label}
             </a>
