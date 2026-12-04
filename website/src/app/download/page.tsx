@@ -44,7 +44,7 @@ export default async function DownloadPage() {
       {/* 2-Column Latest GUI & CLI Binary Cards */}
       <div className="grid gap-5 md:grid-cols-2">
         {/* Desktop GUI */}
-        <div className="flex flex-col justify-between gap-4 rounded-xl border border-[var(--accent-primary)] bg-[var(--bg-card)] p-6">
+        <div className="flex min-w-0 flex-col justify-between gap-4 rounded-xl border border-[var(--accent-primary)] bg-[var(--bg-card)] p-5 sm:p-6">
           <div>
             <h2 className="text-lg font-bold text-[var(--text-primary)]">
               Desktop GUI (Command Deck)
@@ -68,7 +68,7 @@ export default async function DownloadPage() {
         </div>
 
         {/* CLI */}
-        <div className="flex flex-col justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-6">
+        <div className="flex min-w-0 flex-col justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5 sm:p-6">
           <div>
             <h2 className="text-lg font-bold text-[var(--text-primary)]">
               Command-Line Interface (CLI)

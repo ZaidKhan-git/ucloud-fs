@@ -32,7 +32,9 @@ export function Navbar() {
           <span className="text-base font-bold tracking-tight">UcloudFS</span>
         </Link>
 
-        <MorphicNavbar items={NAV_ITEMS} defaultPath="/" className="hidden py-1 md:flex" />
+        <div className="hidden md:block">
+          <MorphicNavbar items={NAV_ITEMS} defaultPath="/" className="py-1" />
+        </div>
 
         <div className="flex items-center gap-2">
           <ThemeToggle />

@@ -71,8 +71,8 @@ export default async function HomePage() {
         </section>
 
         {/* 2. Alternating Narrative Section A: Routing & Striping */}
-        <section className="grid items-start gap-10 lg:grid-cols-[320px_1fr]">
-          <div className="space-y-3">
+        <section className="grid items-start gap-8 lg:grid-cols-[320px_1fr] lg:gap-10">
+          <div className="min-w-0 space-y-3">
             <p className="font-mono text-xs font-medium text-[var(--accent-primary)]">
               PLACEMENT ENGINE
             </p>
@@ -91,14 +91,14 @@ export default async function HomePage() {
             </Link>
           </div>
 
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-5 sm:p-6">
+          <div className="min-w-0 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 sm:p-6">
             <RoutingVisualizer />
           </div>
         </section>
 
         {/* 3. Alternating Narrative Section B: Zero Disk Cache & Vaults */}
-        <section className="grid items-center gap-10 lg:grid-cols-[1fr_340px]">
-          <div className="order-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-5 sm:p-6 lg:order-1">
+        <section className="grid items-center gap-8 lg:grid-cols-[1fr_340px] lg:gap-10">
+          <div className="order-2 min-w-0 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 sm:p-6 lg:order-1">
             <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5 font-mono text-xs">
               <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 text-[var(--text-muted)]">
                 <span>ucloud-fs · runtime telemetry</span>
@@ -119,7 +119,7 @@ export default async function HomePage() {
             </div>
           </div>
 
-          <div className="order-1 space-y-3 lg:order-2">
+          <div className="order-1 min-w-0 space-y-3 lg:order-2">
             <p className="font-mono text-xs font-medium text-[var(--accent-primary)]">
               STREAMING &amp; SECURITY
             </p>

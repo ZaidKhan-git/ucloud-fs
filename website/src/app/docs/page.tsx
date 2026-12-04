@@ -31,7 +31,7 @@ export default function DocsPage() {
       </aside>
 
       {/* Main Content */}
-      <div className="space-y-8">
+      <div className="min-w-0 space-y-8">
         <div>
           <h1 className="text-3xl font-extrabold tracking-tight text-[var(--text-primary)]">
             Documentation &amp; Interactive CLI Builder
