@@ -42,7 +42,7 @@ export default async function DownloadPage() {
       </div>
 
       {/* 2-Column Latest GUI & CLI Binary Cards */}
-      <div className="grid gap-5 md:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
         {/* Desktop GUI */}
         <div className="flex min-w-0 flex-col justify-between gap-4 rounded-xl border border-[var(--accent-primary)] bg-[var(--bg-card)] p-5 sm:p-6">
           <div>
@@ -118,7 +118,7 @@ export default async function DownloadPage() {
       <PrereqChecklist />
 
       {/* Feedback Rating + Giscus Community Q&A */}
-      <div className="grid gap-6 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <FeedbackRatingForm />
         <GiscusComments />
       </div>

@@ -14,6 +14,13 @@ export const metadata: Metadata = {
   title: "UcloudFS — Multi-Cloud Virtual Filesystem & Command Deck",
   description:
     "Pool Google Drive, OneDrive, Dropbox, and S3-compatible buckets into a unified native Windows X:\\ drive backed by WinFsp with zero local disk caching.",
+  icons: {
+    icon: [
+      { url: "/assets/logo-mark.svg", type: "image/svg+xml" },
+      { url: "/favicon.ico", sizes: "any" },
+    ],
+    apple: "/assets/logo-mark.svg",
+  },
 };
 
 const THEME_INIT_SCRIPT = `

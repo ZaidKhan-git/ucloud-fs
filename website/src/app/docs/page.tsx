@@ -11,7 +11,7 @@ const SECTIONS = [
 
 export default function DocsPage() {
   return (
-    <div className="mx-auto grid max-w-6xl gap-6 px-4 py-8 sm:gap-8 sm:px-6 sm:py-12 lg:grid-cols-[240px_1fr]">
+    <div className="mx-auto grid max-w-6xl grid-cols-1 gap-6 px-4 py-8 sm:gap-8 sm:px-6 sm:py-12 lg:grid-cols-[240px_minmax(0,1fr)]">
       {/* Sidebar */}
       <aside className="h-fit rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 lg:sticky lg:top-20">
         <p className="mb-2.5 font-mono text-[11px] font-bold tracking-wider text-[var(--text-muted)]">
@@ -72,7 +72,7 @@ UCLOUD_GOOGLE_CLIENT_SECRET=your-client-secret`}
         <CliBuilder />
         <ProviderMatrix />
 
-        <section id="architecture" className="grid gap-4 sm:grid-cols-2">
+        <section id="architecture" className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5">
             <h3 className="text-sm font-bold text-[var(--text-primary)]">Zero Disk Cache &amp; 150 MB Ceiling</h3>
             <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">

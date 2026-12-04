@@ -112,21 +112,21 @@ export function DownloadButton({
         />
       )}
 
-      <span className="relative z-10 flex items-center gap-2">
+      <span className="relative z-10 flex min-w-0 items-center gap-2">
         {status === "idle" && <Download className="h-4 w-4 shrink-0" />}
         {status === "downloading" && <Loader2 className="h-4 w-4 shrink-0 animate-spin" />}
         {(status === "downloaded" || status === "complete") && (
           <Check className="h-4 w-4 shrink-0" />
         )}
 
-        <span>
+        <span className="truncate">
           {status === "idle" && label}
           {status === "downloading" && `Downloading... ${progress}%`}
           {(status === "downloaded" || status === "complete") && "Download Started"}
         </span>
       </span>
 
-      <span className="relative z-10 text-xs opacity-85">{sizeLabel}</span>
+      <span className="relative z-10 shrink-0 pl-2 text-xs opacity-85">{sizeLabel}</span>
     </button>
   );
 }
