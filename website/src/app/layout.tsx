@@ -4,6 +4,7 @@ import "./globals.css";
 import { ShatterProvider } from "@/components/shatter/ShatterProvider";
 import { Navbar } from "@/components/Navbar";
 import { Footer } from "@/components/Footer";
+import { Analytics } from "@vercel/analytics/next";
 
 const openSans = Open_Sans({
   variable: "--font-open-sans",
@@ -51,6 +52,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
           <main className="min-w-0 flex-1">{children}</main>
           <Footer />
         </ShatterProvider>
+        <Analytics />
       </body>
     </html>
   );
