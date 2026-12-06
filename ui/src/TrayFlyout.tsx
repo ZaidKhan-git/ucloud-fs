@@ -80,6 +80,7 @@ export default function TrayFlyout() {
 
   const cfg = readMountConfigFromStorage();
   const isMounted = state?.is_mounted ?? false;
+  const isMounting = state?.is_mounting ?? false;
   const activeLetter = state?.is_mounted ? state.drive_letter : cfg.driveLetter;
   const activeLabel = state?.is_mounted ? state.volume_label : cfg.volumeLabel;
   const accounts = state?.accounts ?? [];
@@ -158,16 +159,24 @@ export default function TrayFlyout() {
       {/* Drive Quick Actions */}
       <div className="flex flex-col gap-[10px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-[14px] py-[12px]">
         <div className="text-[11px] text-[var(--text-secondary)]">
-          {isMounted ? "Mounted · Zero disk cache" : "Ready to mount · Zero disk cache"}
+          {isMounted
+            ? (state?.telemetry.pending_uploads ?? 0) + (state?.telemetry.pending_deletes ?? 0) > 0
+              ? `Syncing ${(state?.telemetry.pending_uploads ?? 0) + (state?.telemetry.pending_deletes ?? 0)} operations…`
+              : "Mounted · Zero disk cache"
+            : "Ready to mount · Zero disk cache"}
         </div>
         <div className="flex gap-[8px]">
           <button
             type="button"
-            disabled={busy || (!isMounted && accounts.length === 0)}
+            disabled={busy || (!isMounted && (accounts.length === 0 || isMounting))}
             onClick={handlePrimaryAction}
             className="flex-1 cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[12px] py-[7px] text-[12.5px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {isMounted ? `Open Drive ${activeLetter}` : `Connect Drive ${cfg.driveLetter}`}
+            {isMounted
+              ? `Open Drive ${activeLetter}`
+              : isMounting
+                ? "Connecting..."
+                : `Connect Drive ${cfg.driveLetter}`}
           </button>
           {isMounted && (
             <button

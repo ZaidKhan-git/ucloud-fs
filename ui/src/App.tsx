@@ -9,9 +9,12 @@ import dropboxIcon from "./assets/provider-dropbox.svg";
 import s3Icon from "./assets/provider-s3.svg";
 import iconPlay from "./assets/icon-play.svg";
 import iconCheck from "./assets/icon-check.svg";
+import { Spinner } from "./Spinner";
 import {
   AccountInfo,
   BackendState,
+  CLIENT_ID_GUIDE_URL,
+  CONTRIBUTING_URL,
   CREATOR_NAME,
   DeckTab,
   DependencyStatus,
@@ -30,7 +33,6 @@ const TABS: DeckTab[] = ["Drive", "Accounts", "Activity", "Settings"];
 type OAuthSavedEntry = {
   clientId: string;
   clientSecret: string;
-  useDefault?: boolean;
 };
 
 function readSavedOAuthMap(): Partial<Record<ProviderKind, OAuthSavedEntry>> {
@@ -43,9 +45,8 @@ function readSavedOAuthMap(): Partial<Record<ProviderKind, OAuthSavedEntry>> {
     // Migrate legacy single-pair keys if present
     const legacyId = localStorage.getItem("ucloud_oauth_client_id") || "";
     const legacySec = localStorage.getItem("ucloud_oauth_client_secret") || "";
-    const legacyDef = localStorage.getItem("ucloud_oauth_use_default") === "true";
-    if (legacyId || legacySec || legacyDef) {
-      return { GoogleDrive: { clientId: legacyId, clientSecret: legacySec, useDefault: legacyDef } };
+    if (legacyId || legacySec) {
+      return { GoogleDrive: { clientId: legacyId, clientSecret: legacySec } };
     }
   } catch {
     // ignore corrupt storage
@@ -59,7 +60,6 @@ function writeSavedOAuthEntry(provider: ProviderKind, entry: OAuthSavedEntry) {
   next[provider] = {
     clientId: entry.clientId,
     clientSecret: entry.clientSecret,
-    useDefault: provider === "GoogleDrive" ? Boolean(entry.useDefault) : false,
   };
   localStorage.setItem("ucloud_oauth_saved", JSON.stringify(next));
 }
@@ -127,6 +127,10 @@ export default function App() {
   const [state, setState] = useState<BackendState>({
     accounts: [],
     is_mounted: false,
+    is_mounting: false,
+    mount_pages_loaded: 0,
+    mount_files_loaded: 0,
+    mount_elapsed_secs: 0,
     drive_letter: driveLetter,
     volume_label: volumeLabel,
     enable_striping: enableStriping,
@@ -139,6 +143,9 @@ export default function App() {
       session_elapsed_secs: 0,
       recent_events: [],
       breakdown: { photo_bytes: 0, video_bytes: 0, document_bytes: 0 },
+      pending_uploads: 0,
+      pending_deletes: 0,
+      throttled_accounts: [],
     },
   });
 
@@ -196,27 +203,26 @@ export default function App() {
     if (localStorage.getItem("ucloud_oauth_remember") !== "true") return "";
     return readSavedOAuthMap().GoogleDrive?.clientSecret || "";
   });
-  const [addUseDefault, setAddUseDefault] = useState(() => {
-    if (localStorage.getItem("ucloud_oauth_remember") !== "true") return false;
-    return Boolean(readSavedOAuthMap().GoogleDrive?.useDefault);
-  });
+  const [devUnlockOpen, setDevUnlockOpen] = useState(false);
+  const [superuserAlias, setSuperuserAlias] = useState("");
+  const [superuserPass, setSuperuserPass] = useState("");
   const [addBusy, setAddBusy] = useState(false);
 
   const handleSelectProvider = (prov: ProviderKind) => {
     setAddProvider(prov);
+    if (prov !== "GoogleDrive") {
+      setDevUnlockOpen(false);
+    }
     if (prov === "S3") {
-      setAddUseDefault(false);
       return;
     }
     if (rememberOAuth) {
       const saved = readSavedOAuthMap()[prov];
       setAddClientId(saved?.clientId || "");
       setAddClientSecret(saved?.clientSecret || "");
-      setAddUseDefault(prov === "GoogleDrive" ? Boolean(saved?.useDefault) : false);
     } else {
       setAddClientId("");
       setAddClientSecret("");
-      setAddUseDefault(false);
     }
   };
 
@@ -228,7 +234,6 @@ export default function App() {
         writeSavedOAuthEntry(addProvider, {
           clientId: addClientId,
           clientSecret: addClientSecret,
-          useDefault: addUseDefault,
         });
       }
     } else {
@@ -242,7 +247,6 @@ export default function App() {
       writeSavedOAuthEntry(addProvider, {
         clientId: v,
         clientSecret: addClientSecret,
-        useDefault: addUseDefault,
       });
     }
   };
@@ -253,19 +257,6 @@ export default function App() {
       writeSavedOAuthEntry(addProvider, {
         clientId: addClientId,
         clientSecret: v,
-        useDefault: addUseDefault,
-      });
-    }
-  };
-
-  const handleUseDefaultChange = (v: boolean) => {
-    const nextDef = addProvider === "GoogleDrive" ? v : false;
-    setAddUseDefault(nextDef);
-    if (rememberOAuth && addProvider !== "S3") {
-      writeSavedOAuthEntry(addProvider, {
-        clientId: addClientId,
-        clientSecret: addClientSecret,
-        useDefault: nextDef,
       });
     }
   };
@@ -386,6 +377,14 @@ export default function App() {
     }
   }
 
+  async function handleCancelMount() {
+    try {
+      await invoke("cancel_mount");
+    } catch (e) {
+      setErrorBanner(String(e));
+    }
+  }
+
   async function handleSyncNow() {
     if (syncBusy || !state.is_mounted) return;
     setSyncBusy(true);
@@ -457,14 +456,15 @@ export default function App() {
           provider: addProvider,
           clientId: addClientId.trim() || null,
           clientSecret: addClientSecret.trim() || null,
-          useDefaultApp: addUseDefault,
+          superuserAlias: devUnlockOpen ? superuserAlias.trim() || null : null,
+          superuserPassword: devUnlockOpen ? superuserPass : null,
         });
         if (addAttemptRef.current !== attempt) return;
+        setSuperuserPass("");
         if (rememberOAuth) {
           writeSavedOAuthEntry(addProvider, {
             clientId: addClientId,
             clientSecret: addClientSecret,
-            useDefault: addUseDefault,
           });
         } else {
           setAddClientId("");
@@ -655,9 +655,11 @@ export default function App() {
             totalLimit={totalLimit}
             totalFree={totalFree}
             onToggleMount={handleToggleMount}
+            onCancelMount={handleCancelMount}
             onSyncNow={handleSyncNow}
             onOpenExplorer={handleOpenExplorer}
             onOpenSettings={() => setTab("Settings")}
+            onOpenExternal={openExternal}
           />
         )}
 
@@ -675,8 +677,13 @@ export default function App() {
             setAddClientId={handleClientIdChange}
             addClientSecret={addClientSecret}
             setAddClientSecret={handleClientSecretChange}
-            addUseDefault={addUseDefault}
-            setAddUseDefault={handleUseDefaultChange}
+            devUnlockOpen={devUnlockOpen}
+            setDevUnlockOpen={setDevUnlockOpen}
+            superuserAlias={superuserAlias}
+            setSuperuserAlias={setSuperuserAlias}
+            superuserPass={superuserPass}
+            setSuperuserPass={setSuperuserPass}
+            onOpenExternal={openExternal}
             rememberOAuth={rememberOAuth}
             setRememberOAuth={handleRememberOAuthChange}
             s3Name={s3Name}
@@ -781,9 +788,11 @@ function DriveView(props: {
   totalLimit: number;
   totalFree: number;
   onToggleMount: () => void;
+  onCancelMount: () => void;
   onSyncNow: () => void;
   onOpenExplorer: () => void;
   onOpenSettings: () => void;
+  onOpenExternal: (url: string) => void;
 }) {
   const {
     state,
@@ -855,70 +864,105 @@ function DriveView(props: {
   };
 
   return (
-    <div className="flex h-full gap-[16px]">
-      {/* Left Primary Bay */}
-      <div className="flex flex-[1.45] flex-col gap-[14px]">
-        {/* Drive Volume Unit */}
-        <section className="flex flex-col gap-[16px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-card)] px-[20px] py-[18px]">
-          <div className="flex items-center gap-[14px]">
-            <img src={logoMark} alt="" className="h-[42px] w-[42px]" />
-            <div className="flex flex-col gap-[3px]">
-              <h2 className="text-[16px] font-semibold leading-[22px] text-[var(--text-primary)]">
-                {state.is_mounted
-                  ? `Drive ${activeDrive} — ${activeLabel}`
-                  : `Drive ${activeDrive} is Ready to Connect`}
-              </h2>
-              <p className="text-[12.5px] text-[var(--text-secondary)]">
-                {state.is_mounted
-                  ? "Mounted natively in Windows Explorer · Zero persistent disk cache"
-                  : `${state.accounts.length} healthy account(s) ready (${formatGb(totalLimit)}).`}
-              </p>
+    <div className="flex h-full flex-col gap-[10px]">
+      <div className="flex flex-1 min-h-0 gap-[16px]">
+        {/* Left Primary Bay */}
+        <div className="flex flex-[1.45] flex-col gap-[14px]">
+          {/* Drive Volume Unit */}
+          <section className="flex flex-col gap-[16px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-card)] px-[20px] py-[18px]">
+            <div className="flex items-start justify-between gap-[12px]">
+              <div className="flex items-center gap-[14px]">
+                <img src={logoMark} alt="" className="h-[42px] w-[42px]" />
+                <div className="flex flex-col gap-[3px]">
+                  <h2 className="text-[16px] font-semibold leading-[22px] text-[var(--text-primary)]">
+                    {state.is_mounted
+                      ? `Drive ${activeDrive} — ${activeLabel}`
+                      : `Drive ${activeDrive} is Ready to Connect`}
+                  </h2>
+                  <p className="text-[12.5px] text-[var(--text-secondary)]">
+                    {state.is_mounted
+                      ? "Mounted natively in Windows Explorer · Zero persistent disk cache"
+                      : `${state.accounts.length} healthy account(s) ready (${formatGb(totalLimit)}).`}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => props.onOpenExternal(REPO_URL)}
+                className="shrink-0 cursor-pointer text-[12px] font-semibold text-[#16a34a] hover:underline"
+              >
+                ★ Star on GitHub
+              </button>
             </div>
-          </div>
 
-          <div className="flex items-center gap-[10px]">
-            {state.is_mounted ? (
-              <>
-                <button
-                  onClick={props.onOpenExplorer}
-                  className="cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[14px] py-[8px] text-[13px] font-medium text-white hover:opacity-95"
-                >
-                  Open Drive {activeDrive} in Explorer
-                </button>
-                <button
-                  disabled={syncBusy}
-                  onClick={props.onSyncNow}
-                  className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[14px] py-[8px] text-[13px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-50"
-                >
-                  {syncBusy ? "Syncing..." : "Sync Now"}
-                </button>
-                <button
-                  disabled={mountBusy}
-                  onClick={props.onToggleMount}
-                  className="cursor-pointer rounded-[6px] bg-[var(--tint-danger)] px-[14px] py-[8px] text-[13px] font-medium text-[var(--status-danger)] disabled:opacity-50"
-                >
-                  {mountBusy ? "Disconnecting..." : "Disconnect"}
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  disabled={mountBusy}
-                  onClick={props.onToggleMount}
-                  className="cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[14px] py-[8px] text-[13px] font-medium text-white disabled:opacity-50"
-                >
-                  {mountBusy ? "Connecting..." : `Connect Drive ${activeDrive}`}
-                </button>
-                <button
-                  onClick={props.onOpenSettings}
-                  className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[14px] py-[8px] text-[13px] font-medium text-[var(--text-primary)]"
-                >
-                  Change Drive Letter
-                </button>
-              </>
-            )}
-          </div>
-        </section>
+            <div className="flex items-center gap-[10px]">
+              {state.is_mounted ? (
+                <>
+                  <button
+                    onClick={props.onOpenExplorer}
+                    className="cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[14px] py-[8px] text-[13px] font-medium text-white hover:opacity-95"
+                  >
+                    Open Drive {activeDrive} in Explorer
+                  </button>
+                  <button
+                    disabled={syncBusy}
+                    onClick={props.onSyncNow}
+                    className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[14px] py-[8px] text-[13px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-50"
+                  >
+                    {syncBusy ? "Syncing..." : "Sync Now"}
+                  </button>
+                  <button
+                    disabled={mountBusy}
+                    onClick={props.onToggleMount}
+                    className="cursor-pointer rounded-[6px] bg-[var(--tint-danger)] px-[14px] py-[8px] text-[13px] font-medium text-[var(--status-danger)] disabled:opacity-50"
+                  >
+                    {mountBusy ? "Disconnecting..." : "Disconnect"}
+                  </button>
+                </>
+              ) : (
+                <div className="flex w-full flex-col gap-[8px]">
+                  <div className="flex flex-wrap items-center gap-[10px]">
+                    {(() => {
+                      const isConnecting = mountBusy || state.is_mounting;
+                      return (
+                        <>
+                          <button
+                            disabled={isConnecting}
+                            onClick={props.onToggleMount}
+                            className="inline-flex cursor-pointer items-center gap-[8px] rounded-[6px] bg-[var(--accent-primary)] px-[14px] py-[8px] text-[13px] font-medium text-white disabled:cursor-wait disabled:opacity-90"
+                          >
+                            {isConnecting && <Spinner variant="dither" size="sm" label="Connecting" />}
+                            <span>{isConnecting ? "Connecting..." : `Connect Drive ${activeDrive}`}</span>
+                          </button>
+                          {isConnecting && (
+                            <button
+                              type="button"
+                              onClick={props.onCancelMount}
+                              className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[12px] py-[8px] text-[13px] font-medium text-[var(--status-danger)] hover:border-[var(--status-danger)]"
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </>
+                      );
+                    })()}
+                    <button
+                      onClick={props.onOpenSettings}
+                      className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[14px] py-[8px] text-[13px] font-medium text-[var(--text-primary)]"
+                    >
+                      Change Drive Letter
+                    </button>
+                  </div>
+                  {(mountBusy || state.is_mounting) &&
+                    (state.mount_elapsed_secs >= 5 || state.mount_pages_loaded >= 3) && (
+                      <p className="text-[11.5px] text-[var(--text-secondary)]">
+                        Taking longer due to indexing a large cloud file tree — please wait or cancel
+                      </p>
+                    )}
+                </div>
+              )}
+            </div>
+          </section>
 
         {/* Unified Pool Capacity */}
         <section className="flex flex-col gap-[10px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-card)] px-[20px] py-[16px]">
@@ -1120,6 +1164,17 @@ function DriveView(props: {
           )}
         </div>
       </aside>
+      </div>
+      <div className="flex items-center justify-between px-[4px] text-[11.5px] text-[var(--text-muted)]">
+        <span>Zero local disk cache · Encrypted in-memory tokens</span>
+        <button
+          type="button"
+          onClick={() => props.onOpenExternal(CONTRIBUTING_URL)}
+          className="cursor-pointer text-[var(--accent-primary)] hover:underline"
+        >
+          Become a contributor
+        </button>
+      </div>
     </div>
   );
 }
@@ -1137,8 +1192,13 @@ function AccountsView(props: {
   setAddClientId: (v: string) => void;
   addClientSecret: string;
   setAddClientSecret: (v: string) => void;
-  addUseDefault: boolean;
-  setAddUseDefault: (v: boolean) => void;
+  devUnlockOpen: boolean;
+  setDevUnlockOpen: (v: boolean) => void;
+  superuserAlias: string;
+  setSuperuserAlias: (v: string) => void;
+  superuserPass: string;
+  setSuperuserPass: (v: string) => void;
+  onOpenExternal: (url: string) => void;
   rememberOAuth: boolean;
   setRememberOAuth: (v: boolean) => void;
   s3Name: string;
@@ -1444,17 +1504,7 @@ function AccountsView(props: {
               </div>
             ) : (
               <>
-                {props.addProvider === "GoogleDrive" && (
-                  <label className="flex cursor-pointer items-center gap-[8px] text-[12.5px]">
-                    <input
-                      type="checkbox"
-                      checked={props.addUseDefault}
-                      onChange={(e) => props.setAddUseDefault(e.target.checked)}
-                    />
-                    I don&apos;t have my own Client ID &amp; Secret (use default app)
-                  </label>
-                )}
-                {(!props.addUseDefault || props.addProvider !== "GoogleDrive") && (
+                {!props.devUnlockOpen && (
                   <div className="grid grid-cols-2 gap-[10px]">
                     <input
                       type="text"
@@ -1472,6 +1522,42 @@ function AccountsView(props: {
                     />
                   </div>
                 )}
+                {props.devUnlockOpen && props.addProvider === "GoogleDrive" && (
+                  <div className="grid grid-cols-2 gap-[10px]">
+                    <input
+                      type="text"
+                      placeholder="Developer Alias"
+                      value={props.superuserAlias}
+                      onChange={(e) => props.setSuperuserAlias(e.target.value)}
+                      className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-card)] px-[10px] py-[6px] text-[12.5px] text-[var(--text-primary)]"
+                    />
+                    <input
+                      type="password"
+                      placeholder="Developer Password"
+                      value={props.superuserPass}
+                      onChange={(e) => props.setSuperuserPass(e.target.value)}
+                      className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-card)] px-[10px] py-[6px] text-[12.5px] text-[var(--text-primary)]"
+                    />
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-[8px] text-[12px]">
+                  <button
+                    type="button"
+                    onClick={() => props.onOpenExternal(CLIENT_ID_GUIDE_URL)}
+                    className="cursor-pointer text-[var(--accent-primary)] hover:underline"
+                  >
+                    How to generate Client Id and Client Secret?
+                  </button>
+                  {props.addProvider === "GoogleDrive" && (
+                    <button
+                      type="button"
+                      onClick={() => props.setDevUnlockOpen(!props.devUnlockOpen)}
+                      className="cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
+                    >
+                      {props.devUnlockOpen ? "Use custom Client ID" : "Developer Unlock"}
+                    </button>
+                  )}
+                </div>
                 <label className="flex cursor-pointer items-center gap-[8px] text-[12px] text-[var(--text-secondary)]">
                   <input
                     type="checkbox"
@@ -1637,6 +1723,14 @@ function ActivityView({ state }: { state: BackendState }) {
           <div className="text-[11.5px] text-[var(--text-secondary)]">
             Indexed Inodes: {state.telemetry.indexed_inodes}
           </div>
+          <div className="text-[11.5px] text-[var(--text-secondary)]">
+            Pending Mutations: {state.telemetry.pending_uploads} uploads · {state.telemetry.pending_deletes} deletes
+          </div>
+          {state.telemetry.throttled_accounts.length > 0 && (
+            <div className="text-[11.5px] text-[var(--status-danger)]">
+              Throttle Cooldown: {state.telemetry.throttled_accounts.join(", ")}
+            </div>
+          )}
         </div>
       </aside>
     </div>
@@ -1692,6 +1786,9 @@ function SettingsView(props: {
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
+  const [feedbackText, setFeedbackText] = useState("");
+  const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const [copiedEmail, setCopiedEmail] = useState(false);
 
   async function handleFactoryReset() {
     if (resetBusy) return;
@@ -1846,6 +1943,60 @@ function SettingsView(props: {
         </div>
       </section>
 
+      <section className="flex flex-col gap-[10px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-card)] px-[20px] py-[18px]">
+        <div>
+          <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+            Feedback
+          </h3>
+          <p className="text-[12px] text-[var(--text-secondary)]">
+            Share your experience or report an issue directly on GitHub, or email{" "}
+            <span className="font-mono text-[var(--text-primary)]">ucloudfs@gmail.com</span>.
+          </p>
+        </div>
+        <textarea
+          rows={3}
+          placeholder="Tell us how UcloudFS is working for you..."
+          value={feedbackText}
+          onChange={(e) => setFeedbackText(e.target.value)}
+          className="w-full rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[10px] py-[8px] text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+        />
+        <div className="flex flex-wrap items-center justify-between gap-[8px]">
+          <div className="flex items-center gap-[8px]">
+            <button
+              type="button"
+              disabled={!feedbackText.trim()}
+              onClick={async () => {
+                setFeedbackMsg(null);
+                try {
+                  await invoke("submit_feedback", { message: feedbackText });
+                  setFeedbackText("");
+                  setFeedbackMsg("Opened feedback form in your browser.");
+                } catch (e) {
+                  setFeedbackMsg(String(e));
+                }
+              }}
+              className="cursor-pointer rounded-[6px] bg-[var(--accent-primary)] px-[12px] py-[6px] text-[12.5px] font-medium text-white disabled:opacity-50"
+            >
+              Send Feedback
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText("ucloudfs@gmail.com");
+                setCopiedEmail(true);
+                setTimeout(() => setCopiedEmail(false), 2000);
+              }}
+              className="cursor-pointer rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-[10px] py-[6px] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              {copiedEmail ? "Copied ucloudfs@gmail.com" : "Copy ucloudfs@gmail.com"}
+            </button>
+          </div>
+          {feedbackMsg && (
+            <span className="text-[11.5px] text-[var(--text-secondary)]">{feedbackMsg}</span>
+          )}
+        </div>
+      </section>
+
       <section className="flex items-center justify-between gap-[16px] rounded-[8px] border border-[var(--status-danger)]/40 bg-[var(--bg-card)] px-[20px] py-[16px]">
         <div>
           <div className="text-[13px] font-medium text-[var(--text-primary)]">
@@ -1911,13 +2062,22 @@ function SettingsView(props: {
 
       <div className="flex items-center justify-between px-[4px] text-[11.5px] text-[var(--text-muted)]">
         <span>UcloudFS · Created by {CREATOR_NAME}</span>
-        <button
-          type="button"
-          onClick={() => invoke("open_external_url", { url: REPO_URL })}
-          className="cursor-pointer text-[var(--accent-primary)] hover:underline"
-        >
-          Official GitHub Repository
-        </button>
+        <div className="flex items-center gap-[14px]">
+          <button
+            type="button"
+            onClick={() => invoke("open_external_url", { url: CONTRIBUTING_URL })}
+            className="cursor-pointer text-[var(--accent-primary)] hover:underline"
+          >
+            Become a contributor
+          </button>
+          <button
+            type="button"
+            onClick={() => invoke("open_external_url", { url: REPO_URL })}
+            className="cursor-pointer text-[var(--accent-primary)] hover:underline"
+          >
+            Official GitHub Repository
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -26,11 +26,18 @@ export interface TelemetrySnapshot {
   session_elapsed_secs: number;
   recent_events: string[];
   breakdown: StorageBreakdown;
+  pending_uploads: number;
+  pending_deletes: number;
+  throttled_accounts: string[];
 }
 
 export interface BackendState {
   accounts: AccountInfo[];
   is_mounted: boolean;
+  is_mounting: boolean;
+  mount_pages_loaded: number;
+  mount_files_loaded: number;
+  mount_elapsed_secs: number;
   drive_letter: string;
   volume_label: string;
   enable_striping: boolean;
@@ -43,6 +50,10 @@ export const POOL_COLORS = ["#3b82f6", "#8b5cf6", "#10b981", "#f59e0b"];
 
 export const CREATOR_NAME = "Khan Zaid";
 export const REPO_URL = "https://github.com/ZaidKhan-git/ucloud-fs";
+export const CLIENT_ID_GUIDE_URL =
+  "https://github.com/ZaidKhan-git/ucloud-fs#how-to-create-your-own-google-oauth-client-id--secret";
+export const CONTRIBUTING_URL =
+  "https://github.com/ZaidKhan-git/ucloud-fs/blob/main/CONTRIBUTING.md";
 export const WINFSP_DOWNLOAD_URL = "https://winfsp.dev/rel/";
 export const WEBVIEW2_DOWNLOAD_URL =
   "https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section";

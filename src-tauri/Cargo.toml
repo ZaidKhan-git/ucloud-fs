@@ -1,7 +1,7 @@
 [package]
 name = "ucloud-fs-desktop"
-version = "3.0.0"
-description = "ucloud-fs v3.0 Command Deck (Tauri 2)"
+version = "3.1.0"
+description = "ucloud-fs v3.1 Command Deck (Tauri 2)"
 authors = ["ucloud-fs Team"]
 edition = "2024"
 
