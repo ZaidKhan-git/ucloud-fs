@@ -12,6 +12,10 @@ use crate::error::VfsError;
 use crate::network::client::GoogleFileInput;
 use crate::network::provider::ProviderClient;
 use crate::routing::chunker::{FileManifest, OversizedFileChunker, StreamingStripedUpload};
+use crate::routing::coalescer::{
+    CoalescerContext, CoalescerStats, MutationCoalescer, PendingDelete, PendingUpload,
+    SINGLE_SHOT_RAM_CAP_BYTES,
+};
 use crate::routing::inode::{NewFileParams, StorageLocation, VirtualInode};
 use crate::routing::placement::{
     PlacementDecision, PlacementEngine, SingleReservationGuard, StripedPlacementPlan,
@@ -20,7 +24,7 @@ use crate::routing::placement::{
 use crate::routing::sync::DeltaSyncEngine;
 use crate::routing::InMemoryRoutingTable;
 use crate::security::session::SessionController;
-use crate::stream::backpressure::MemoryBackpressureValve;
+use crate::stream::backpressure::{MemoryBackpressureValve, MemoryReservation};
 use crate::stream::read_window::{
     ByteSource, MockByteSource, SingleAccountByteSource, StripedManifestByteSource,
 };
@@ -81,6 +85,8 @@ struct WritePendingState {
     striped_plan: Option<StripedPlacementPlan>,
     striped_uploader: Option<StreamingStripedUpload>,
     uploaded_bytes: Vec<u8>,
+    ram_reservations: Vec<MemoryReservation>,
+    modified_time_rfc3339: Option<String>,
     delete_on_close: bool,
     preferred_account: Option<String>,
     overwriting_existing: Option<(u64, String, String)>,
@@ -682,9 +688,12 @@ pub struct UcloudFsDriver {
     manifest_cache: DashMap<u64, FileManifest>,
     volume_label: RwLock<String>,
     is_mounted: AtomicBool,
-    event_sink: RwLock<Option<EventSink>>,
+    event_sink: Arc<RwLock<Option<EventSink>>>,
     recent_access_events: DashMap<u64, std::time::Instant>,
     last_access_prune: std::sync::Mutex<std::time::Instant>,
+    coalescer: MutationCoalescer,
+    coalescer_tokens: Arc<DashMap<String, String>>,
+    mkdir_inflight: Arc<DashMap<(String, String), Arc<Notify>>>,
 }
 
 impl UcloudFsDriver {
@@ -695,6 +704,35 @@ impl UcloudFsDriver {
             MAX_SHARED_BLOCKS,
             Arc::clone(&deps.valve),
         ));
+        let event_sink = Arc::new(RwLock::new(None::<EventSink>));
+        let is_mounted = AtomicBool::new(true);
+        let coalescer_tokens = Arc::new(DashMap::new());
+        let mkdir_inflight = Arc::new(DashMap::new());
+        let sink_ref = Arc::clone(&event_sink);
+        if let Some(lim) = deps.client.limiter_arc(None) {
+            deps.placement_engine.set_limiter(lim);
+        }
+        let coalescer = MutationCoalescer::spawn(
+            CoalescerContext {
+                routing_table: Arc::clone(&deps.routing_table),
+                placement_engine: Arc::clone(&deps.placement_engine),
+                session: Arc::clone(&deps.session),
+                client: deps.client.clone(),
+                sync_engine: Arc::clone(&deps.sync_engine),
+                notifier: Arc::clone(&deps.notifier),
+                prompter: Arc::clone(&deps.prompter),
+                account_tokens: Arc::clone(&coalescer_tokens),
+                mkdir_inflight: Arc::clone(&mkdir_inflight),
+                on_event: Arc::new(move |msg| {
+                    if let Ok(g) = sink_ref.read()
+                        && let Some(cb) = g.as_ref()
+                    {
+                        cb(msg);
+                    }
+                }),
+            },
+            &deps.rt_handle,
+        );
         Self {
             routing_table: deps.routing_table,
             placement_engine: deps.placement_engine,
@@ -715,10 +753,13 @@ impl UcloudFsDriver {
             volume_label: RwLock::new(
                 deps.volume_label.unwrap_or_else(|| "ucloud".to_string()),
             ),
-            is_mounted: AtomicBool::new(true),
-            event_sink: RwLock::new(None),
+            is_mounted,
+            event_sink,
             recent_access_events: DashMap::new(),
             last_access_prune: std::sync::Mutex::new(std::time::Instant::now()),
+            coalescer,
+            coalescer_tokens,
+            mkdir_inflight,
         }
     }
 
@@ -726,6 +767,63 @@ impl UcloudFsDriver {
     pub fn set_event_sink(&self, sink: EventSink) {
         if let Ok(mut guard) = self.event_sink.write() {
             *guard = Some(sink);
+        }
+    }
+
+    /// Flushes all pending coalesced uploads and batch deletes.
+    pub async fn flush_coalescer(&self) {
+        self.coalescer.flush_all().await;
+    }
+
+    /// Synchronous coalescer drain for OS threads outside a Tokio runtime.
+    pub fn block_on_flush_coalescer(&self) {
+        self.rt_handle.block_on(self.coalescer.flush_all());
+    }
+
+    /// Returns live `MutationCoalescer` queue depth for UI telemetry.
+    #[must_use]
+    pub fn coalescer_stats(&self) -> CoalescerStats {
+        self.coalescer.stats()
+    }
+
+    /// Returns currently throttled account IDs from the underlying limiter.
+    #[must_use]
+    pub fn throttled_accounts(&self) -> Vec<String> {
+        self.client
+            .limiter_arc(None)
+            .map(|l| l.throttled_accounts())
+            .unwrap_or_default()
+    }
+
+    /// Returns the number of queued coalescer writes targeting `account_id`.
+    #[must_use]
+    pub fn account_queue_depth(&self, account_id: &str) -> usize {
+        self.coalescer.account_queue_depth(account_id)
+    }
+
+    /// Marks an open `WritePending` handle for `delete_on_close` and returns `true` if handled.
+    pub fn mark_delete_on_close(&self, fh: u64) -> bool {
+        let Some(HandleState::WritePending(wp_mutex)) = self.open_handles.get(&fh).map(|g| g.value().clone()) else {
+            return false;
+        };
+        if let Ok(mut wp) = wp_mutex.try_lock() {
+            wp.delete_on_close = true;
+            wp.ram_reservations.clear();
+            wp.uploaded_bytes.clear();
+            return true;
+        }
+        false
+    }
+
+    /// Stores a pending `modifiedTime` RFC3339 timestamp on an open `WritePending` handle.
+    pub fn set_basic_info_mtime(&self, fh: u64, mtime_rfc3339: Option<String>) {
+        let Some(mtime) = mtime_rfc3339 else {
+            return;
+        };
+        if let Some(HandleState::WritePending(wp_mutex)) = self.open_handles.get(&fh).map(|g| g.value().clone())
+            && let Ok(mut wp) = wp_mutex.try_lock()
+        {
+            wp.modified_time_rfc3339 = Some(mtime);
         }
     }
 
@@ -810,11 +908,13 @@ impl UcloudFsDriver {
     /// Registers an OAuth token for a linked Google account.
     pub fn set_account_token(&self, account_id: &str, token: &str) {
         self.account_tokens.insert(account_id.to_string(), token.to_string());
+        self.coalescer_tokens.insert(account_id.to_string(), token.to_string());
     }
 
     /// Removes a linked account's cached OAuth token.
     pub fn remove_account_token(&self, account_id: &str) {
         self.account_tokens.remove(account_id);
+        self.coalescer_tokens.remove(account_id);
         self.session.remove_account(account_id);
     }
 
@@ -1065,8 +1165,15 @@ impl UcloudFsDriver {
             .ok_or_else(|| VfsError::NotFound(format!("File or directory '{path}' not found")))
     }
 
-    /// File Info: Evaluated strictly from in-memory routing table in <0.01 ms with ZERO network calls.
+    /// File Info: Evaluated from in-memory routing table (<0.01 ms), flushing any pending
+    /// write-behind upload on the target path if not yet materialized.
     pub fn get_file_info(&self, path: &str) -> Result<FileInfo, VfsError> {
+        if self.coalescer.stats().pending_uploads > 0 && self.resolve_path(path).is_err() {
+            let _ = self.execute_vfs_async_op(Some(path), || async move {
+                self.coalescer.wait_path_barrier(path).await;
+                Ok(())
+            });
+        }
         self.execute_vfs_op(Some(path), || {
             let ino = self.resolve_path(path)?;
             let node = self
@@ -1226,8 +1333,14 @@ impl UcloudFsDriver {
         }
     }
 
-    /// Opens an existing file for reading.
+    /// Opens an existing file for reading, flushing any pending write-behind upload on `path`.
     pub fn open(&self, path: &str) -> Result<u64, VfsError> {
+        if self.coalescer.stats().pending_uploads > 0 && self.resolve_path(path).is_err() {
+            let _ = self.execute_vfs_async_op(Some(path), || async move {
+                self.coalescer.wait_path_barrier(path).await;
+                Ok(())
+            });
+        }
         self.execute_vfs_op(Some(path), || {
             let ino = self.resolve_path(path)?;
             let node = self
@@ -1388,7 +1501,8 @@ impl UcloudFsDriver {
 
     /// Creates a new virtual file in pending write state.
     pub fn create(&self, path: &str) -> Result<u64, VfsError> {
-        self.execute_vfs_op(Some(path), || {
+        self.execute_vfs_async_op(Some(path), || async move {
+            self.coalescer.wait_path_barrier(path).await;
             let (parent_ino, filename) = self.resolve_path_parent_and_name(path)?;
             let fh = self.allocate_fh();
 
@@ -1444,6 +1558,8 @@ impl UcloudFsDriver {
                     striped_plan: None,
                     striped_uploader: None,
                     uploaded_bytes: Vec::new(),
+                    ram_reservations: Vec::new(),
+                    modified_time_rfc3339: None,
                     delete_on_close: false,
                     preferred_account,
                     overwriting_existing,
@@ -1453,6 +1569,56 @@ impl UcloudFsDriver {
             debug!(fh, path, "Created pending write handle");
             Ok(fh)
         })
+    }
+
+    /// Single-flight `mkdir` deduplication wrapper around `ensure_remote_folder_chain_impl`.
+    /// Prevents concurrent uploads into a newly created folder from racing duplicate `create_folder` calls.
+    pub async fn ensure_remote_folder_chain_single_flight(
+        routing_table: &InMemoryRoutingTable,
+        client: &ProviderClient,
+        sync_engine: &DeltaSyncEngine,
+        mkdir_inflight: &DashMap<(String, String), Arc<Notify>>,
+        target_ino: u64,
+        account_id: &str,
+        token: &str,
+    ) -> Result<Option<String>, VfsError> {
+        if target_ino == InMemoryRoutingTable::ROOT_INO {
+            return Ok(None);
+        }
+        if let Some(fid) = routing_table.get_remote_folder_id(target_ino, account_id) {
+            return Ok(Some(fid));
+        }
+
+        let canonical_path = routing_table
+            .get_path_for_inode(target_ino)
+            .unwrap_or_else(|| format!("ino:{target_ino}"))
+            .to_ascii_lowercase();
+        let key = (account_id.to_string(), canonical_path);
+
+        loop {
+            if let Some(fid) = routing_table.get_remote_folder_id(target_ino, account_id) {
+                return Ok(Some(fid));
+            }
+            let existing_notify = mkdir_inflight.get(&key).map(|g| Arc::clone(g.value()));
+            if let Some(notify) = existing_notify {
+                notify.notified().await;
+                continue;
+            }
+            let notify = Arc::new(Notify::new());
+            mkdir_inflight.insert(key.clone(), Arc::clone(&notify));
+            let res = Self::ensure_remote_folder_chain_impl(
+                routing_table,
+                client,
+                sync_engine,
+                target_ino,
+                account_id,
+                token,
+            )
+            .await;
+            mkdir_inflight.remove(&key);
+            notify.notify_waiters();
+            return res;
+        }
     }
 
     /// Creates a new directory purely in RAM (<0.001 ms). Remote folders are lazily materialized on upload.
@@ -1566,10 +1732,11 @@ impl UcloudFsDriver {
         account_id: &str,
         token: &str,
     ) -> Result<Option<String>, VfsError> {
-        Self::ensure_remote_folder_chain_impl(
+        Self::ensure_remote_folder_chain_single_flight(
             &self.routing_table,
             &self.client,
             &self.sync_engine,
+            &self.mkdir_inflight,
             target_ino,
             account_id,
             token,
@@ -1648,6 +1815,8 @@ impl UcloudFsDriver {
                     striped_plan: None,
                     striped_uploader: None,
                     uploaded_bytes: Vec::new(),
+                    ram_reservations: Vec::new(),
+                    modified_time_rfc3339: None,
                     delete_on_close: false,
                     preferred_account,
                     overwriting_existing,
@@ -1661,7 +1830,84 @@ impl UcloudFsDriver {
         Ok(())
     }
 
-    /// Sets the file size / allocation size. Intercepts allocation size to resolve placement target!
+    async fn promote_write_pending(
+        &self,
+        fh: u64,
+        wp: &mut WritePendingState,
+        declared_size: u64,
+    ) -> Result<(), VfsError> {
+        if wp.write_spool.is_some()
+            || wp.striped_plan.is_some()
+            || wp.striped_uploader.is_some()
+        {
+            return Ok(());
+        }
+        let decision = self
+            .placement_engine
+            .resolve_placement_with_affinity(
+                declared_size.max(1),
+                &wp.filename,
+                &*self.prompter,
+                wp.preferred_account.as_deref(),
+            )
+            .await?;
+
+        match decision {
+            PlacementDecision::SingleAccount(guard) => {
+                let account_id = guard.account_id.clone();
+                let token = self.resolve_account_token_async(&account_id).await?;
+                let parent_remote = self
+                    .ensure_remote_folder_chain(wp.parent_ino, &account_id, &token)
+                    .await?;
+                let metadata = GoogleFileInput {
+                    name: wp.filename.clone(),
+                    mime_type: Some("application/octet-stream".to_string()),
+                    parents: parent_remote.map(|pid| vec![pid]),
+                    app_properties: None,
+                };
+
+                let session_uri = self
+                    .client
+                    .initiate_resumable_upload(&account_id, &token, &metadata)
+                    .await?;
+
+                let mut spool = EphemeralWriteHandle::new(
+                    fh,
+                    self.client.clone(),
+                    account_id,
+                    session_uri,
+                    &self.valve,
+                )?;
+                spool.set_declared_size(declared_size);
+
+                if !wp.uploaded_bytes.is_empty() {
+                    let buffered = std::mem::take(&mut wp.uploaded_bytes);
+                    wp.ram_reservations.clear();
+                    spool.write(0, &buffered).await?;
+                }
+
+                wp.write_spool = Some(spool);
+                wp.single_guard = Some(guard);
+            }
+            PlacementDecision::StripedManifest(guard) => {
+                wp.striped_plan = Some(guard.plan.clone());
+                let mut uploader = StreamingStripedUpload::new(wp.parent_ino, guard, &self.valve)?;
+                if !wp.uploaded_bytes.is_empty() {
+                    let buffered = std::mem::take(&mut wp.uploaded_bytes);
+                    wp.ram_reservations.clear();
+                    uploader
+                        .write(0, &buffered, &self.client, |acc| async move {
+                            self.resolve_account_token_async(&acc).await
+                        })
+                        .await?;
+                }
+                wp.striped_uploader = Some(uploader);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the file size / allocation size. Defers cloud initiation for small files (`<= 4 MB`).
     pub fn set_file_size(&self, fh: u64, size: u64) -> Result<(), VfsError> {
         self.execute_vfs_async_op(None, || async move {
             let handle_state = self
@@ -1674,59 +1920,8 @@ impl UcloudFsDriver {
                 let mut wp = wp_mutex.lock().await;
                 wp.allocation_size = size;
 
-                if wp.write_spool.is_none()
-                    && wp.striped_plan.is_none()
-                    && wp.striped_uploader.is_none()
-                    && size > 0
-                {
-                    let decision = self
-                        .placement_engine
-                        .resolve_placement_with_affinity(
-                            size,
-                            &wp.filename,
-                            &*self.prompter,
-                            wp.preferred_account.as_deref(),
-                        )
-                        .await?;
-
-                    match decision {
-                        PlacementDecision::SingleAccount(guard) => {
-                            let account_id = guard.account_id.clone();
-                            let token = self.resolve_account_token_async(&account_id).await?;
-                            let parent_remote = self.ensure_remote_folder_chain(wp.parent_ino, &account_id, &token).await?;
-                            let metadata = GoogleFileInput {
-                                name: wp.filename.clone(),
-                                mime_type: Some("application/octet-stream".to_string()),
-                                parents: parent_remote.map(|pid| vec![pid]),
-                                app_properties: None,
-                            };
-
-                            let session_uri = self
-                                .client
-                                .initiate_resumable_upload(&account_id, &token, &metadata)
-                                .await?;
-
-                            let mut spool = EphemeralWriteHandle::new(
-                                fh,
-                                self.client.clone(),
-                                account_id,
-                                session_uri,
-                                &self.valve,
-                            )?;
-                            spool.set_declared_size(size);
-
-                            wp.write_spool = Some(spool);
-                            wp.single_guard = Some(guard);
-                        }
-                        PlacementDecision::StripedManifest(guard) => {
-                            wp.striped_plan = Some(guard.plan.clone());
-                            wp.striped_uploader = Some(StreamingStripedUpload::new(
-                                wp.parent_ino,
-                                guard,
-                                &self.valve,
-                            )?);
-                        }
-                    }
+                if size > SINGLE_SHOT_RAM_CAP_BYTES as u64 {
+                    self.promote_write_pending(fh, &mut wp, size).await?;
                 }
             }
 
@@ -1823,17 +2018,52 @@ impl UcloudFsDriver {
                     res
                 } else {
                     let rel_offset = effective_offset as usize;
-                    if rel_offset > wp.uploaded_bytes.len() {
-                        wp.uploaded_bytes.resize(rel_offset, 0);
-                        wp.uploaded_bytes.extend_from_slice(buffer);
-                    } else if rel_offset + buffer.len() <= wp.uploaded_bytes.len() {
-                        wp.uploaded_bytes[rel_offset..rel_offset + buffer.len()].copy_from_slice(buffer);
+                    let new_len = (rel_offset + buffer.len()).max(wp.uploaded_bytes.len());
+                    let delta = new_len.saturating_sub(wp.uploaded_bytes.len());
+                    let can_buffer_in_ram = new_len <= SINGLE_SHOT_RAM_CAP_BYTES
+                        && (delta == 0
+                            || match self.valve.try_acquire(delta) {
+                                Some(res) => {
+                                    wp.ram_reservations.push(res);
+                                    true
+                                }
+                                None => false,
+                            });
+
+                    if can_buffer_in_ram {
+                        if rel_offset > wp.uploaded_bytes.len() {
+                            wp.uploaded_bytes.resize(rel_offset, 0);
+                            wp.uploaded_bytes.extend_from_slice(buffer);
+                        } else if rel_offset + buffer.len() <= wp.uploaded_bytes.len() {
+                            wp.uploaded_bytes[rel_offset..rel_offset + buffer.len()]
+                                .copy_from_slice(buffer);
+                        } else {
+                            let overwrite_len = wp.uploaded_bytes.len() - rel_offset;
+                            wp.uploaded_bytes[rel_offset..]
+                                .copy_from_slice(&buffer[..overwrite_len]);
+                            wp.uploaded_bytes.extend_from_slice(&buffer[overwrite_len..]);
+                        }
+                        Ok(buffer.len())
                     } else {
-                        let overwrite_len = wp.uploaded_bytes.len() - rel_offset;
-                        wp.uploaded_bytes[rel_offset..].copy_from_slice(&buffer[..overwrite_len]);
-                        wp.uploaded_bytes.extend_from_slice(&buffer[overwrite_len..]);
+                        self.promote_write_pending(fh, &mut wp, new_len as u64).await?;
+                        if let Some(spool) = &mut wp.write_spool {
+                            spool.write(effective_offset, buffer).await
+                        } else if let Some(mut uploader) = wp.striped_uploader.take() {
+                            let res = uploader
+                                .write(effective_offset, buffer, &self.client, |acc| async move {
+                                    self.resolve_account_token_async(&acc).await
+                                })
+                                .await;
+                            if res.is_ok() {
+                                wp.striped_uploader = Some(uploader);
+                            }
+                            res
+                        } else {
+                            Err(VfsError::InternalFault(
+                                "Failed to promote write handle".to_string(),
+                            ))
+                        }
                     }
-                    Ok(buffer.len())
                 }
             } else {
                 Err(VfsError::InternalFault("Handle not open for writing".to_string()))
@@ -1878,6 +2108,8 @@ impl UcloudFsDriver {
     ) -> Result<(), VfsError> {
         self.execute_vfs_async_op(Some(old_path), || async move {
             sandbox::validate_path(new_path)?;
+            self.coalescer.wait_path_barrier(old_path).await;
+            self.coalescer.wait_path_barrier(new_path).await;
 
             let (old_parent, old_name) = self.resolve_path_parent_and_name(old_path)?;
             let (new_parent, new_name) = self.resolve_path_parent_and_name(new_path)?;
@@ -2145,36 +2377,21 @@ impl UcloudFsDriver {
             self.notifier.notify_updated(&parent_path);
 
             if !cloud_deletions.is_empty() {
-                let client = self.client.clone();
-                let session = Arc::clone(&self.session);
-                let tokens_map = self.all_token_fallbacks();
-                self.rt_handle.spawn(async move {
-                    for (account_id, file_id) in cloud_deletions {
-                        let token_opt = if let Some(mgr) = session.get_account_sync(&account_id) {
-                            mgr.get_valid_access_token().await.ok()
-                        } else {
-                            tokens_map
-                                .get(&account_id)
-                                .or_else(|| {
-                                    tokens_map
-                                        .iter()
-                                        .find(|(k, _)| k.eq_ignore_ascii_case(&account_id))
-                                        .map(|(_, v)| v)
-                                })
-                                .cloned()
-                        };
-
-                        if let Some(token) = token_opt {
-                            if let Err(e) = client.delete_file(&account_id, &token, &file_id).await {
-                                warn!(account = %account_id, file_id = %file_id, error = %e, "Failed to delete file on Google Drive");
-                            } else {
-                                info!(account = %account_id, file_id = %file_id, "Successfully deleted remote file on Google Drive");
-                            }
-                        } else {
-                            warn!(account = %account_id, file_id = %file_id, "No OAuth token registered for account; remote cloud deletion skipped");
-                        }
-                    }
-                });
+                for (account_id, file_id) in cloud_deletions {
+                    let _ = self.coalescer.enqueue_delete(PendingDelete {
+                        account_id,
+                        remote_id: file_id,
+                        virtual_path: path.to_string(),
+                        is_dir,
+                        size_bytes: node.size,
+                        parent_ino,
+                        name: filename.clone(),
+                        location: node.location.clone(),
+                        modified_time: node.modified_time,
+                        created_time: node.created_time,
+                        is_striped_chunk: false,
+                    });
+                }
             }
 
             self.emit_event(format!(
@@ -2288,61 +2505,31 @@ impl UcloudFsDriver {
             if let HandleState::WritePending(wp_mutex) = handle_state {
                 let mut wp = wp_mutex.lock().await;
                 if wp.delete_on_close {
-                    debug!(fh, path = %wp.path, "Cancelled write handle with delete_on_close");
+                    wp.ram_reservations.clear();
+                    wp.uploaded_bytes.clear();
+                    debug!(fh, path = %wp.path, "Cancelled write handle with delete_on_close (0 API calls)");
                     return Ok(());
                 }
 
-                // If no spool was initialized yet (e.g. WriteFile was called without SetFileSize),
-                // initialize spool now from accumulated uploaded_bytes.
+                // Deferred single-shot fast path: enqueue small files (<= 4 MB) into the
+                // write-behind MutationCoalescer and return immediately to Explorer.
                 if wp.write_spool.is_none()
                     && wp.striped_guard.is_none()
                     && wp.striped_uploader.is_none()
                 {
-                    let total_bytes = wp.uploaded_bytes.len() as u64;
-                    let decision = self
-                        .placement_engine
-                        .resolve_placement_with_affinity(
-                            total_bytes.max(1),
-                            &wp.filename,
-                            &*self.prompter,
-                            wp.preferred_account.as_deref(),
-                        )
-                        .await?;
-
-                    match decision {
-                        PlacementDecision::SingleAccount(guard) => {
-                            let account_id = guard.account_id.clone();
-                            let token = self.resolve_account_token_async(&account_id).await?;
-                            let parent_remote = self.ensure_remote_folder_chain(wp.parent_ino, &account_id, &token).await?;
-                            let metadata = GoogleFileInput {
-                                name: wp.filename.clone(),
-                                mime_type: Some("application/octet-stream".to_string()),
-                                parents: parent_remote.map(|pid| vec![pid]),
-                                app_properties: None,
-                            };
-                            let session_uri = self
-                                .client
-                                .initiate_resumable_upload(&account_id, &token, &metadata)
-                                .await?;
-                            let mut spool = EphemeralWriteHandle::new(
-                                fh,
-                                self.client.clone(),
-                                account_id,
-                                session_uri,
-                                &self.valve,
-                            )?;
-                            spool.set_declared_size(total_bytes);
-                            if !wp.uploaded_bytes.is_empty() {
-                                spool.write(0, &wp.uploaded_bytes).await?;
-                            }
-                            wp.write_spool = Some(spool);
-                            wp.single_guard = Some(guard);
-                        }
-                        PlacementDecision::StripedManifest(guard) => {
-                            wp.striped_plan = Some(guard.plan.clone());
-                            wp.striped_guard = Some(guard);
-                        }
-                    }
+                    let bytes = std::mem::take(&mut wp.uploaded_bytes);
+                    let reservations = std::mem::take(&mut wp.ram_reservations);
+                    self.coalescer.enqueue_upload(PendingUpload {
+                        parent_ino: wp.parent_ino,
+                        filename: wp.filename.clone(),
+                        virtual_path: wp.path.clone(),
+                        data: Bytes::from(bytes),
+                        modified_time_rfc3339: wp.modified_time_rfc3339.clone(),
+                        preferred_account: wp.preferred_account.clone(),
+                        overwriting_existing: wp.overwriting_existing.take(),
+                        ram_reservations: reservations,
+                    })?;
+                    return Ok(());
                 }
 
                 if let Some(mut spool) = wp.write_spool.take() {

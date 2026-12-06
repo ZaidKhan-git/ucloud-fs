@@ -29,12 +29,26 @@ struct Harness {
 /// upload PUT answers with (200 = success, 500 = simulated upload failure).
 async fn harness(accounts: &[(&str, u64, u64)], chunk_put_status: u16) -> Harness {
     let server = MockServer::start().await;
+    let uri = server.uri();
     Mock::given(method("POST"))
         .and(path("/upload/drive/v3/files"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("Location", format!("{}/session_1", server.uri()).as_str()),
-        )
+        .respond_with(move |req: &wiremock::Request| {
+            if req.url.query().unwrap_or("").contains("uploadType=multipart") {
+                if chunk_put_status == 200 {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "id": "new_file_id",
+                        "name": "new_file_id",
+                        "mimeType": "application/octet-stream",
+                        "size": "2000"
+                    }))
+                } else {
+                    ResponseTemplate::new(chunk_put_status)
+                }
+            } else {
+                ResponseTemplate::new(200)
+                    .insert_header("Location", format!("{uri}/session_1").as_str())
+            }
+        })
         .mount(&server)
         .await;
     let put = if chunk_put_status == 200 {
@@ -192,6 +206,7 @@ async fn successful_overwrite_replaces_entry_and_deletes_old_cloud_copy() {
     h.driver.set_file_size(fh, 2000).expect("set_file_size");
     write_all(&h.driver, fh, &data).expect("write");
     h.driver.cleanup(fh).expect("cleanup commit");
+    h.driver.flush_coalescer().await;
     let ino = h
         .routing_table
         .lookup(InMemoryRoutingTable::ROOT_INO, "report.txt")

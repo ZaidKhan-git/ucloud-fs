@@ -2,9 +2,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use bytes::Bytes;
 use dashmap::DashMap;
 use hmac::{Hmac, Mac};
+use md5::Md5;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, HOST, RANGE};
@@ -18,7 +21,8 @@ use crate::network::client::{
     ChunkUploadResult, GoogleAbout, GoogleChangesList, GoogleFileInput, GoogleFileList,
     GoogleFileMetadata, GoogleStorageQuota, GoogleUser,
 };
-use crate::network::limiter::{MultiTierLimiter, QuotaCost};
+use crate::network::limiter::{MultiTierLimiter, OpKind, ProviderRateProfile, QuotaCost};
+use crate::network::provider::{BatchDeleteItem, BatchDeleteResult, BatchDeleteStatus};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -138,6 +142,11 @@ impl S3Client {
         key
     }
 
+    #[must_use]
+    pub fn limiter(&self) -> &Arc<MultiTierLimiter> {
+        &self.limiter
+    }
+
     async fn send_signed(
         &self,
         method: Method,
@@ -146,9 +155,13 @@ impl S3Client {
         extra_headers: &[(&str, &str)],
         body: Bytes,
     ) -> Result<Response, VfsError> {
+        let (cost, op_kind) = match method {
+            Method::GET | Method::HEAD => (QuotaCost::FilesGet, OpKind::Read),
+            _ => (QuotaCost::FilesCreate, OpKind::Mutation),
+        };
         let _permit = self
             .limiter
-            .acquire_budget(&self.config.account_id, QuotaCost::FilesCreate)
+            .acquire_budget_for(&self.config.account_id, cost, op_kind, ProviderRateProfile::S3)
             .await?;
 
         let origin = self.base_origin();
@@ -891,6 +904,118 @@ impl S3Client {
         .await
     }
 
+    /// Single-shot S3 `PutObject` (`<= 5 MiB`), skipping multipart initiation/completion.
+    pub async fn upload_single_shot(
+        &self,
+        _account_id: &str,
+        _access_token: &str,
+        metadata: &GoogleFileInput,
+        data: Bytes,
+        _modified_time_rfc3339: Option<&str>,
+    ) -> Result<String, VfsError> {
+        let parent_id = metadata.parents.as_ref().and_then(|p| p.first()).map(String::as_str);
+        let key = self.build_key(parent_id, &metadata.name, false);
+        let resp = self
+            .send_signed(Method::PUT, Some(&key), &[], &[], data)
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(VfsError::InternalFault(format!(
+                "S3 PutObject failed ({status}): {text}"
+            )));
+        }
+        Ok(key)
+    }
+
+    /// Batch-deletes up to 1,000 S3 object keys per `POST /?delete` (`DeleteObjects` XML) call.
+    pub async fn delete_batch(
+        &self,
+        _account_id: &str,
+        _access_token: &str,
+        items: &[BatchDeleteItem],
+    ) -> Result<Vec<BatchDeleteResult>, VfsError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all_results = Vec::with_capacity(items.len());
+        for chunk in items.chunks(1000) {
+            let mut xml = String::from("<Delete><Quiet>false</Quiet>");
+            for item in chunk {
+                xml.push_str("<Object><Key>");
+                xml.push_str(&xml_escape(&item.remote_id));
+                xml.push_str("</Key></Object>");
+            }
+            xml.push_str("</Delete>");
+            let xml_bytes = xml.into_bytes();
+            let md5_digest = Md5::digest(&xml_bytes);
+            let md5_b64 = BASE64_STANDARD.encode(md5_digest);
+
+            let resp = self
+                .send_signed(
+                    Method::POST,
+                    None,
+                    &[("delete", "")],
+                    &[
+                        ("content-md5", &md5_b64),
+                        ("content-type", "application/xml"),
+                    ],
+                    Bytes::from(xml_bytes),
+                )
+                .await?;
+
+            let status = resp.status();
+            let resp_xml = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                let is_retryable = status.as_u16() == 429 || status.is_server_error();
+                for item in chunk {
+                    all_results.push(BatchDeleteResult {
+                        remote_id: item.remote_id.clone(),
+                        status: if is_retryable {
+                            BatchDeleteStatus::Retryable {
+                                retry_after: None,
+                                error: format!("S3 DeleteObjects HTTP {status}: {resp_xml}"),
+                            }
+                        } else {
+                            BatchDeleteStatus::Permanent {
+                                error: format!("S3 DeleteObjects HTTP {status}: {resp_xml}"),
+                            }
+                        },
+                    });
+                }
+                continue;
+            }
+
+            let errors = parse_s3_delete_errors(&resp_xml);
+            for item in chunk {
+                if let Some((code, msg)) = errors.get(&item.remote_id) {
+                    let retryable = code == "SlowDown"
+                        || code == "ServiceUnavailable"
+                        || code == "InternalError";
+                    all_results.push(BatchDeleteResult {
+                        remote_id: item.remote_id.clone(),
+                        status: if retryable {
+                            BatchDeleteStatus::Retryable {
+                                retry_after: None,
+                                error: format!("S3 {code}: {msg}"),
+                            }
+                        } else {
+                            BatchDeleteStatus::Permanent {
+                                error: format!("S3 {code}: {msg}"),
+                            }
+                        },
+                    });
+                } else {
+                    all_results.push(BatchDeleteResult {
+                        remote_id: item.remote_id.clone(),
+                        status: BatchDeleteStatus::Ok,
+                    });
+                }
+            }
+        }
+        Ok(all_results)
+    }
+
     pub async fn abort_upload_session(&self, session_uri: &str) {
         if let Some((_, mutex)) = self.sessions.remove(session_uri) {
             let session = mutex.into_inner();
@@ -919,6 +1044,76 @@ struct ListObjectsPage {
     objects: Vec<S3ObjectEntry>,
     is_truncated: bool,
     next_continuation_token: Option<String>,
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_s3_delete_errors(xml: &str) -> std::collections::HashMap<String, (String, String)> {
+    let mut errors = std::collections::HashMap::new();
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut in_error = false;
+    let mut current_tag = String::new();
+    let mut cur_key = String::new();
+    let mut cur_code = String::new();
+    let mut cur_msg = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if name == "Error" {
+                    in_error = true;
+                    cur_key.clear();
+                    cur_code.clear();
+                    cur_msg.clear();
+                }
+                current_tag = name;
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if name == "Error" && in_error {
+                    if !cur_key.is_empty() {
+                        errors.insert(
+                            std::mem::take(&mut cur_key),
+                            (std::mem::take(&mut cur_code), std::mem::take(&mut cur_msg)),
+                        );
+                    }
+                    in_error = false;
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Text(e)) => {
+                if in_error
+                    && let Ok(val) = e.unescape()
+                {
+                    match current_tag.as_str() {
+                        "Key" => cur_key.push_str(val.as_ref()),
+                        "Code" => cur_code.push_str(val.as_ref()),
+                        "Message" => cur_msg.push_str(val.as_ref()),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    errors
 }
 
 fn parse_list_objects_v2(xml: &str) -> Result<ListObjectsPage, VfsError> {

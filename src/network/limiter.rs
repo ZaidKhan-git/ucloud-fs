@@ -1,15 +1,51 @@
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+use rand::Rng;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::error::VfsError;
+
+static EPOCH_ANCHOR: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_ms_now() -> u64 {
+    let anchor = EPOCH_ANCHOR.get_or_init(Instant::now);
+    u64::try_from(Instant::now().saturating_duration_since(*anchor).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Operation classification for split Read vs Mutation admission control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    Read,
+    Mutation,
+}
+
+/// Provider-specific mutation concurrency and AIMD rate profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderRateProfile {
+    GoogleDrive,
+    OneDrive,
+    Dropbox,
+    S3,
+}
+
+impl ProviderRateProfile {
+    /// `(initial_tenths, min_tenths, max_tenths, max_mutation_concurrency)`
+    #[must_use]
+    pub const fn mutation_params(self) -> (u32, u32, u32, usize) {
+        match self {
+            Self::GoogleDrive => (25, 5, 30, 3),
+            Self::OneDrive | Self::Dropbox => (40, 5, 60, 4),
+            Self::S3 => (320, 20, 640, 24),
+        }
+    }
+}
 
 /// Weighted quota costs for Google Drive v3 API operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,12 +125,20 @@ impl Drop for ApiPermitGuard {
     }
 }
 
-/// Admission controller for a single linked Google account.
+/// Admission controller for a single linked account with split Read and Mutation buckets.
 pub struct AccountLimiter {
     account_id: String,
     rate_limiter: Arc<DefaultDirectRateLimiter>,
     semaphore: Arc<Semaphore>,
-    cooldown_until: Arc<RwLock<Option<Instant>>>,
+    mutation_semaphore: Arc<Semaphore>,
+    mutation_rate_tenths: Arc<AtomicU32>,
+    mutation_min_tenths: u32,
+    mutation_max_tenths: u32,
+    next_mutation_slot_ms: Arc<AtomicU64>,
+    last_throttle_ms: Arc<AtomicU64>,
+    throttle_attempts: Arc<AtomicU32>,
+    cooldown_until_ms: Arc<AtomicU64>,
+    mutation_cooldown_until_ms: Arc<AtomicU64>,
     total_units_consumed: Arc<AtomicU64>,
     active_concurrency: Arc<AtomicUsize>,
     peak_concurrency: Arc<AtomicUsize>,
@@ -104,27 +148,48 @@ impl AccountLimiter {
     /// Creates a new per-account limiter with the specified quota per second and max concurrency.
     #[must_use]
     pub fn new(account_id: String, quota_per_sec: u32, max_concurrency: usize) -> Self {
+        Self::with_profile(account_id, quota_per_sec, max_concurrency, ProviderRateProfile::GoogleDrive)
+    }
+
+    /// Creates a new per-account limiter configured for a specific provider rate profile.
+    #[must_use]
+    pub fn with_profile(
+        account_id: String,
+        quota_per_sec: u32,
+        max_concurrency: usize,
+        profile: ProviderRateProfile,
+    ) -> Self {
         let nonzero_quota = NonZeroU32::new(quota_per_sec).unwrap_or(NonZeroU32::MIN);
         let quota = Quota::per_second(nonzero_quota).allow_burst(nonzero_quota);
         let rate_limiter = Arc::new(RateLimiter::direct(quota));
         let semaphore = Arc::new(Semaphore::new(max_concurrency));
+        let (init_tenths, min_tenths, max_tenths, mut_conc) = profile.mutation_params();
+        let effective_mut_conc = mut_conc.min(max_concurrency.max(1));
 
         Self {
             account_id,
             rate_limiter,
             semaphore,
-            cooldown_until: Arc::new(RwLock::new(None)),
+            mutation_semaphore: Arc::new(Semaphore::new(effective_mut_conc)),
+            mutation_rate_tenths: Arc::new(AtomicU32::new(init_tenths)),
+            mutation_min_tenths: min_tenths,
+            mutation_max_tenths: max_tenths,
+            next_mutation_slot_ms: Arc::new(AtomicU64::new(0)),
+            last_throttle_ms: Arc::new(AtomicU64::new(monotonic_ms_now())),
+            throttle_attempts: Arc::new(AtomicU32::new(0)),
+            cooldown_until_ms: Arc::new(AtomicU64::new(0)),
+            mutation_cooldown_until_ms: Arc::new(AtomicU64::new(0)),
             total_units_consumed: Arc::new(AtomicU64::new(0)),
             active_concurrency: Arc::new(AtomicUsize::new(0)),
             peak_concurrency: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    /// Trips the account circuit breaker for the given duration (e.g. following HTTP 429/5xx).
+    /// Trips the account circuit breaker for the given duration (lock-free atomic update).
     pub async fn trip_cooldown(&self, duration: Duration) {
-        let until = Instant::now() + duration;
-        let mut guard = self.cooldown_until.write().await;
-        *guard = Some(until);
+        let dur_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let until_ms = monotonic_ms_now().saturating_add(dur_ms);
+        self.cooldown_until_ms.fetch_max(until_ms, Ordering::SeqCst);
         warn!(
             account = %self.account_id,
             duration_ms = duration.as_millis(),
@@ -132,19 +197,129 @@ impl AccountLimiter {
         );
     }
 
-    /// Checks if the account is currently cooling down, and waits until all overlapping cooldowns elapse.
-    pub async fn wait_if_cooling_down(&self) {
-        loop {
-            let cooldown = {
-                let guard = self.cooldown_until.read().await;
-                *guard
-            };
+    /// Returns true if the account is currently in an active cooldown window.
+    #[must_use]
+    pub fn is_cooling_down(&self) -> bool {
+        let now = monotonic_ms_now();
+        self.cooldown_until_ms.load(Ordering::Acquire) > now
+            || self.mutation_cooldown_until_ms.load(Ordering::Acquire) > now
+    }
 
-            match cooldown {
-                Some(until) if until > Instant::now() => {
-                    tokio::time::sleep_until(until).await;
+    /// Returns the current AIMD mutation rate in ops/sec.
+    #[must_use]
+    pub fn current_mutation_rate_ops(&self) -> f64 {
+        f64::from(self.mutation_rate_tenths.load(Ordering::Relaxed)) / 10.0
+    }
+
+    /// Records a mutation throttle (`429` or `403 userRateLimitExceeded`), halving the AIMD
+    /// mutation rate, computing full-jitter exponential backoff, and tripping shared cooldown.
+    pub fn record_mutation_throttle(&self, retry_after: Option<Duration>) -> Duration {
+        let mut cur = self.mutation_rate_tenths.load(Ordering::Relaxed);
+        loop {
+            let next = (cur / 2).max(self.mutation_min_tenths);
+            match self.mutation_rate_tenths.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+
+        let attempt = self.throttle_attempts.fetch_add(1, Ordering::Relaxed).min(5);
+        let cap_ms = (1000u64 << attempt).min(32_000);
+        let jitter_ms = rand::thread_rng().gen_range(0..=cap_ms);
+        let retry_ms = retry_after
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(32_000))
+            .unwrap_or(0);
+        let wait_ms = jitter_ms.max(retry_ms).max(50);
+
+        let now = monotonic_ms_now();
+        self.last_throttle_ms.store(now, Ordering::Relaxed);
+        self.mutation_cooldown_until_ms
+            .fetch_max(now.saturating_add(wait_ms), Ordering::SeqCst);
+
+        warn!(
+            account = %self.account_id,
+            new_rate_ops = f64::from(self.mutation_rate_tenths.load(Ordering::Relaxed)) / 10.0,
+            wait_ms,
+            attempt = attempt + 1,
+            "AIMD mutation throttle: halved rate and set shared cooldown"
+        );
+        Duration::from_millis(wait_ms)
+    }
+
+    /// Records a throttle-free mutation completion; resets backoff attempts and ramps +0.2 ops/s
+    /// after 60s without throttles.
+    pub fn record_mutation_success(&self) {
+        self.throttle_attempts.store(0, Ordering::Relaxed);
+        let now = monotonic_ms_now();
+        let last = self.last_throttle_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 60_000
+            && self
+                .last_throttle_ms
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let mut cur = self.mutation_rate_tenths.load(Ordering::Relaxed);
+            loop {
+                let next = (cur + 2).min(self.mutation_max_tenths);
+                if next == cur {
+                    break;
                 }
-                _ => break,
+                match self.mutation_rate_tenths.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    /// Waits until any active mutation cooldown elapses.
+    pub async fn wait_if_mutation_cooling_down(&self) {
+        loop {
+            let now = monotonic_ms_now();
+            let until = self
+                .cooldown_until_ms
+                .load(Ordering::Acquire)
+                .max(self.mutation_cooldown_until_ms.load(Ordering::Acquire));
+            if until > now {
+                tokio::time::sleep(Duration::from_millis(until - now)).await;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Waits for the next AIMD-paced mutation slot for this account.
+    async fn wait_for_mutation_slot(&self) {
+        let rate_tenths = u64::from(self.mutation_rate_tenths.load(Ordering::Relaxed).max(1));
+        let interval_ms = (10_000 / rate_tenths).max(1);
+        let now = monotonic_ms_now();
+        let mut scheduled = self.next_mutation_slot_ms.load(Ordering::Relaxed);
+        loop {
+            let slot = scheduled.max(now);
+            let next = slot.saturating_add(interval_ms);
+            match self.next_mutation_slot_ms.compare_exchange_weak(
+                scheduled,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if slot > now {
+                        tokio::time::sleep(Duration::from_millis(slot - now)).await;
+                    }
+                    break;
+                }
+                Err(actual) => scheduled = actual,
             }
         }
     }
@@ -222,6 +397,16 @@ impl MultiTierLimiter {
     /// Retrieves or registers the limiter for an account without holding map locks across I/O.
     #[must_use]
     pub fn get_or_create_account(&self, account_id: &str) -> Arc<AccountLimiter> {
+        self.get_or_create_account_with_profile(account_id, ProviderRateProfile::GoogleDrive)
+    }
+
+    /// Retrieves or registers the limiter for an account with a specific provider rate profile.
+    #[must_use]
+    pub fn get_or_create_account_with_profile(
+        &self,
+        account_id: &str,
+        profile: ProviderRateProfile,
+    ) -> Arc<AccountLimiter> {
         // Strict single-guard rule: drop DashMap guard immediately after lookup/insert
         if let Some(entry) = self.accounts.get(account_id) {
             return Arc::clone(entry.value());
@@ -230,10 +415,11 @@ impl MultiTierLimiter {
         self.accounts
             .entry(account_id.to_string())
             .or_insert_with(|| {
-                Arc::new(AccountLimiter::new(
+                Arc::new(AccountLimiter::with_profile(
                     account_id.to_string(),
                     self.per_account_quota_per_sec,
                     self.per_account_concurrency,
+                    profile,
                 ))
             })
             .clone()
@@ -245,28 +431,72 @@ impl MultiTierLimiter {
         limiter.trip_cooldown(duration).await;
     }
 
-    /// Three-layer admission controller:
-    /// 1. Per-account circuit breaker check.
-    /// 2. Layer 1: Per-account weighted token bucket (`governor`).
-    /// 3. Layer 2: Global IP token bucket (`governor`).
-    /// 4. Layer 3: Per-account concurrency semaphore (strict cap of 24).
-    ///
-    /// Wrapped in a backpressure timeout (default 25s). If budget cannot be acquired in time,
-    /// fails gracefully with `VfsError::RateLimitTimeout` (`STATUS_DEVICE_BUSY` / `EBUSY`).
+    /// Records a mutation throttle for an account with AIMD halving and returns the backoff wait.
+    pub fn record_mutation_throttle(
+        &self,
+        account_id: &str,
+        profile: ProviderRateProfile,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        self.get_or_create_account_with_profile(account_id, profile)
+            .record_mutation_throttle(retry_after)
+    }
+
+    /// Records a throttle-free mutation completion for AIMD ramp-up.
+    pub fn record_mutation_success(&self, account_id: &str, profile: ProviderRateProfile) {
+        self.get_or_create_account_with_profile(account_id, profile)
+            .record_mutation_success();
+    }
+
+    /// Returns true if the account is currently in a cooldown window.
+    #[must_use]
+    pub fn is_cooling_down(&self, account_id: &str) -> bool {
+        self.accounts
+            .get(account_id)
+            .is_some_and(|e| e.value().is_cooling_down())
+    }
+
+    /// Returns all account IDs currently in active throttle cooldown.
+    #[must_use]
+    pub fn throttled_accounts(&self) -> Vec<String> {
+        self.accounts
+            .iter()
+            .filter(|e| e.value().is_cooling_down())
+            .map(|e| e.key().clone())
+            .collect()
+    }
+
+    /// Three-layer admission controller (Read path — high concurrency & burst).
     pub async fn acquire_budget(
         &self,
         account_id: &str,
         cost: QuotaCost,
     ) -> Result<ApiPermitGuard, VfsError> {
-        let limiter = self.get_or_create_account(account_id);
+        self.acquire_budget_for(account_id, cost, OpKind::Read, ProviderRateProfile::GoogleDrive)
+            .await
+    }
+
+    /// Split Read vs. Mutation admission controller.
+    /// Mutations use a separate concurrency semaphore, shared atomic cooldown, and AIMD pacing
+    /// so background writes never starve concurrent media reads.
+    pub async fn acquire_budget_for(
+        &self,
+        account_id: &str,
+        cost: QuotaCost,
+        op_kind: OpKind,
+        profile: ProviderRateProfile,
+    ) -> Result<ApiPermitGuard, VfsError> {
+        let limiter = self.get_or_create_account_with_profile(account_id, profile);
         let cost_units = cost.units();
         let nonzero_cost = cost.nonzero_units();
         let global_limiter = Arc::clone(&self.global_limiter);
 
         tokio::time::timeout(self.backpressure_timeout, async move {
-            // Layer 3 first: Acquire per-account concurrency semaphore before consuming token-bucket quota
-            // so waiters that time out on concurrency never waste rate-limit budget.
-            let permit = match limiter.semaphore.clone().acquire_owned().await {
+            let sem = match op_kind {
+                OpKind::Read => limiter.semaphore.clone(),
+                OpKind::Mutation => limiter.mutation_semaphore.clone(),
+            };
+            let permit = match sem.acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => {
                     return Err(VfsError::InternalFault(
@@ -275,14 +505,30 @@ impl MultiTierLimiter {
                 }
             };
 
-            // Check & wait on circuit breaker cooldown if active
-            limiter.wait_if_cooling_down().await;
-
-            // Layer 1: Per-account token bucket
-            if limiter.rate_limiter.until_n_ready(nonzero_cost).await.is_err() {
-                return Err(VfsError::InternalFault(
-                    "Requested quota units exceed maximum token bucket burst capacity".to_string(),
-                ));
+            match op_kind {
+                OpKind::Read => {
+                    // Reads only pause on explicit read/global circuit-breaker cooldowns,
+                    // never on write-mutation throttles.
+                    loop {
+                        let now = monotonic_ms_now();
+                        let until = limiter.cooldown_until_ms.load(Ordering::Acquire);
+                        if until > now {
+                            tokio::time::sleep(Duration::from_millis(until - now)).await;
+                        } else {
+                            break;
+                        }
+                    }
+                    if limiter.rate_limiter.until_n_ready(nonzero_cost).await.is_err() {
+                        return Err(VfsError::InternalFault(
+                            "Requested quota units exceed maximum token bucket burst capacity"
+                                .to_string(),
+                        ));
+                    }
+                }
+                OpKind::Mutation => {
+                    limiter.wait_if_mutation_cooling_down().await;
+                    limiter.wait_for_mutation_slot().await;
+                }
             }
 
             // Layer 2: Global IP rate limiter

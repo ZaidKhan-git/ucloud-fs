@@ -5,6 +5,7 @@ use dashmap::DashMap;
 use tracing::{debug, info, warn};
 
 use crate::error::VfsError;
+use crate::network::limiter::MultiTierLimiter;
 use crate::vfs::prompt::ChunkPrompter;
 
 /// Exactly 20 MiB (20,971,520 bytes), the LCM of Google (256 KiB), OneDrive (320 KiB), and Dropbox (4 MiB).
@@ -183,6 +184,8 @@ pub enum PlacementDecision {
     StripedManifest(StripedReservationGuard),
 }
 
+pub type QueueDepthProbe = Arc<dyn Fn(&str) -> usize + Send + Sync>;
+
 /// Smart placement engine managing three-tier allocation and quota reservations.
 pub struct PlacementEngine {
     accounts: DashMap<String, Arc<AccountQuota>>,
@@ -191,6 +194,10 @@ pub struct PlacementEngine {
     priority_order: std::sync::RwLock<Option<Vec<String>>>,
     routing_mode: std::sync::RwLock<RoutingMode>,
     round_robin_cursor: AtomicUsize,
+    limiter: std::sync::RwLock<Option<Arc<MultiTierLimiter>>>,
+    queue_depth_probe: std::sync::RwLock<Option<QueueDepthProbe>>,
+    spillover_threshold: AtomicUsize,
+    spillover_on_custom_priority: AtomicBool,
 }
 
 impl PlacementEngine {
@@ -204,6 +211,10 @@ impl PlacementEngine {
             priority_order: std::sync::RwLock::new(None),
             routing_mode: std::sync::RwLock::new(RoutingMode::MostAvailable),
             round_robin_cursor: AtomicUsize::new(0),
+            limiter: std::sync::RwLock::new(None),
+            queue_depth_probe: std::sync::RwLock::new(None),
+            spillover_threshold: AtomicUsize::new(5),
+            spillover_on_custom_priority: AtomicBool::new(false),
         }
     }
 
@@ -217,7 +228,51 @@ impl PlacementEngine {
             priority_order: std::sync::RwLock::new(None),
             routing_mode: std::sync::RwLock::new(RoutingMode::MostAvailable),
             round_robin_cursor: AtomicUsize::new(0),
+            limiter: std::sync::RwLock::new(None),
+            queue_depth_probe: std::sync::RwLock::new(None),
+            spillover_threshold: AtomicUsize::new(5),
+            spillover_on_custom_priority: AtomicBool::new(false),
         }
+    }
+
+    /// Attaches a `MultiTierLimiter` for cooldown-aware spillover.
+    pub fn set_limiter(&self, limiter: Arc<MultiTierLimiter>) {
+        if let Ok(mut g) = self.limiter.write() {
+            *g = Some(limiter);
+        }
+    }
+
+    /// Attaches a live queue-depth probe (e.g. from `MutationCoalescer`).
+    pub fn set_queue_depth_probe(&self, probe: QueueDepthProbe) {
+        if let Ok(mut g) = self.queue_depth_probe.write() {
+            *g = Some(probe);
+        }
+    }
+
+    /// Configures whether `CustomPriority` may spill over when the top account is throttled.
+    pub fn set_spillover_on_custom_priority(&self, enabled: bool) {
+        self.spillover_on_custom_priority
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    fn is_account_backpressured(&self, account_id: &str) -> bool {
+        let cooling = self
+            .limiter
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|l| l.is_cooling_down(account_id)))
+            .unwrap_or(false);
+        if cooling {
+            return true;
+        }
+        let threshold = self.spillover_threshold.load(Ordering::Relaxed);
+        let depth = self
+            .queue_depth_probe
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|f| f(account_id)))
+            .unwrap_or(0);
+        depth > threshold
     }
 
     /// Sets or clears a custom account upload priority order (`None` restores free-space ordering).
@@ -412,8 +467,26 @@ impl PlacementEngine {
             .unwrap_or(0);
         let total_pool_free: u64 = candidates.iter().map(|a| a.effective_free_bytes()).sum();
 
+        let spillover_enabled = mode == RoutingMode::MostAvailable
+            || (mode == RoutingMode::CustomPriority
+                && self.spillover_on_custom_priority.load(Ordering::Relaxed));
+
+        if spillover_enabled {
+            let has_idle = candidates
+                .iter()
+                .any(|c| !self.is_account_backpressured(&c.account_id));
+            if has_idle {
+                candidates.sort_by_key(|c| self.is_account_backpressured(&c.account_id));
+            }
+        }
+
         // Tier 1a: Check preferred account affinity first (overwrite affinity or MostAvailable folder affinity)
         if let Some(pref_id) = preferred_account
+            && !(spillover_enabled
+                && self.is_account_backpressured(pref_id)
+                && candidates
+                    .iter()
+                    .any(|c| c.account_id != pref_id && !self.is_account_backpressured(&c.account_id)))
             && let Some(acc) = self.accounts.get(pref_id)
             && acc.healthy.load(Ordering::Relaxed)
             && acc.try_reserve(size, self.safety_margin)

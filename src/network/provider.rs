@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -11,8 +12,37 @@ use crate::network::client::{
     GoogleFileList, GoogleFileMetadata,
 };
 use crate::network::dropbox::DropboxClient;
+use crate::network::limiter::MultiTierLimiter;
 use crate::network::onedrive::OneDriveClient;
 use crate::network::s3::S3Client;
+
+/// Descriptor for a single item in a provider batch delete request.
+#[derive(Debug, Clone)]
+pub struct BatchDeleteItem {
+    pub remote_id: String,
+    pub virtual_path: String,
+    pub is_dir: bool,
+}
+
+/// Per-item outcome returned by `ProviderClient::delete_batch`.
+#[derive(Debug, Clone)]
+pub enum BatchDeleteStatus {
+    Ok,
+    Retryable {
+        retry_after: Option<Duration>,
+        error: String,
+    },
+    Permanent {
+        error: String,
+    },
+}
+
+/// Result for one item in a batch delete call.
+#[derive(Debug, Clone)]
+pub struct BatchDeleteResult {
+    pub remote_id: String,
+    pub status: BatchDeleteStatus,
+}
 
 /// Supported cloud storage providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -243,6 +273,66 @@ impl ProviderClient {
             account_id,
             upload_resumable_chunk(session_uri, chunk, start_byte, end_byte, total_size)
         )
+    }
+
+    #[must_use]
+    pub fn limiter_for_account(&self, account_id: &str) -> Option<&Arc<MultiTierLimiter>> {
+        match self {
+            Self::GoogleDrive(c) => Some(c.limiter()),
+            Self::OneDrive(c) => Some(c.limiter()),
+            Self::Dropbox(c) => Some(c.limiter()),
+            Self::S3(c) => Some(c.limiter()),
+            Self::Multi(map) => {
+                // Multi wraps Arc<MultiTierLimiter> inside each entry; return None here and use
+                // `limiter_arc(account_id)` for cloned Arc access without holding DashMap guard.
+                let _ = (map, account_id);
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn limiter_arc(&self, account_id: Option<&str>) -> Option<Arc<MultiTierLimiter>> {
+        match self {
+            Self::GoogleDrive(c) => Some(Arc::clone(c.limiter())),
+            Self::OneDrive(c) => Some(Arc::clone(c.limiter())),
+            Self::Dropbox(c) => Some(Arc::clone(c.limiter())),
+            Self::S3(c) => Some(Arc::clone(c.limiter())),
+            Self::Multi(map) => {
+                if let Some(acc) = account_id
+                    && let Some(entry) = map.get(acc)
+                {
+                    return entry.value().limiter_arc(Some(acc));
+                }
+                map.iter()
+                    .next()
+                    .and_then(|e| e.value().limiter_arc(Some(e.key())))
+            }
+        }
+    }
+
+    pub async fn upload_single_shot(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        metadata: &GoogleFileInput,
+        data: Bytes,
+        modified_time_rfc3339: Option<&str>,
+    ) -> Result<String, VfsError> {
+        dispatch_account!(
+            self,
+            account_id,
+            upload_single_shot(access_token, metadata, data, modified_time_rfc3339)
+        )
+    }
+
+    pub async fn delete_batch(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        items: &[BatchDeleteItem],
+    ) -> Result<Vec<BatchDeleteResult>, VfsError> {
+        dispatch_account!(self, account_id, delete_batch(access_token, items))
     }
 
     pub async fn abort_upload_session(&self, account_id: &str, session_uri: &str) {

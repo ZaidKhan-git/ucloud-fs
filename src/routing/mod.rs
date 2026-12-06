@@ -1,4 +1,5 @@
 pub mod chunker;
+pub mod coalescer;
 pub mod inode;
 pub mod placement;
 pub mod sync;

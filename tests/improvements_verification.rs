@@ -53,10 +53,34 @@ async fn mount_strict_mock(server: &MockServer, cloud: Arc<StrictMockCloud>) {
     let c_init = Arc::clone(&cloud);
     Mock::given(method("POST"))
         .and(path("/upload/drive/v3/files"))
-        .respond_with(move |_: &Request| {
+        .respond_with(move |req: &Request| {
             if c_init.fail_upload_init.load(Ordering::SeqCst) {
                 return ResponseTemplate::new(403)
                     .set_body_json(serde_json::json!({ "error": "forbidden" }));
+            }
+            if req.url.query().unwrap_or("").contains("uploadType=multipart") {
+                let fid = format!("fid_ss_{}", c_init.next_id.fetch_add(1, Ordering::SeqCst));
+                // Extract raw media bytes from the second multipart part
+                let raw = &req.body;
+                let payload = raw
+                    .windows(4)
+                    .enumerate()
+                    .filter(|(_, w)| *w == b"\r\n\r\n")
+                    .nth(1)
+                    .map(|(idx, _)| {
+                        let start = idx + 4;
+                        let end = raw[start..]
+                            .windows(4)
+                            .position(|w| w == b"\r\n--")
+                            .map(|p| start + p)
+                            .unwrap_or(raw.len());
+                        raw[start..end].to_vec()
+                    })
+                    .unwrap_or_default();
+                c_init.files.lock().unwrap().insert(fid.clone(), payload);
+                return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": fid
+                }));
             }
             let sid = format!("sess_{}", c_init.next_id.fetch_add(1, Ordering::SeqCst));
             c_init.sessions.lock().unwrap().insert(sid.clone(), Vec::new());
@@ -159,6 +183,31 @@ async fn mount_strict_mock(server: &MockServer, cloud: Arc<StrictMockCloud>) {
                 c_del.deleted.lock().unwrap().push(fid.to_string());
             }
             ResponseTemplate::new(204)
+        })
+        .mount(server)
+        .await;
+
+    let c_batch_del = Arc::clone(&cloud);
+    Mock::given(method("POST"))
+        .and(path("/batch/drive/v3"))
+        .respond_with(move |req: &Request| {
+            let body = String::from_utf8_lossy(&req.body);
+            let mut resp = String::new();
+            let mut idx = 0usize;
+            for line in body.lines() {
+                if let Some(rest) = line.strip_prefix("DELETE /drive/v3/files/") {
+                    if let Some(fid) = rest.split_whitespace().next() {
+                        c_batch_del.deleted.lock().unwrap().push(fid.to_string());
+                    }
+                    resp.push_str(&format!(
+                        "--rb\r\nContent-Type: application/http\r\nContent-ID: <response-item-{idx}>\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"
+                    ));
+                    idx += 1;
+                }
+            }
+            resp.push_str("--rb--\r\n");
+            ResponseTemplate::new(200)
+                .set_body_raw(resp.into_bytes(), "multipart/mixed; boundary=rb")
         })
         .mount(server)
         .await;
@@ -294,12 +343,13 @@ async fn test_token_auto_refresh_and_fail_fast_upload_init() {
     driver.write(fh, 0, b"hello").unwrap();
     driver.cleanup(fh).unwrap();
     driver.close(fh).unwrap();
+    driver.flush_coalescer().await;
     assert!(routing_table.resolve_path("/ok.txt").is_ok());
 
-    // Failure during initiate_resumable_upload must propagate Err instead of falling back to 127.0.0.1:0
+    // Failure during initiate_resumable_upload (> 4 MB) must propagate Err instead of falling back to 127.0.0.1:0
     cloud.fail_upload_init.store(true, Ordering::SeqCst);
     let fh2 = driver.create("/fail.txt").unwrap();
-    let err = driver.set_file_size(fh2, 10).unwrap_err();
+    let err = driver.set_file_size(fh2, 5 * 1024 * 1024).unwrap_err();
     assert!(matches!(err, VfsError::PermissionDenied(_)));
     driver.close(fh2).unwrap();
 
@@ -321,6 +371,7 @@ async fn test_zero_byte_commit_and_overwrite_and_rename_rollback() {
     let fh0 = driver.create("/empty.txt").unwrap();
     driver.cleanup(fh0).unwrap();
     driver.close(fh0).unwrap();
+    driver.flush_coalescer().await;
     let ino0 = routing_table.resolve_path("/empty.txt").unwrap();
     assert_eq!(routing_table.get_inode(ino0).unwrap().size, 0);
 
@@ -330,6 +381,7 @@ async fn test_zero_byte_commit_and_overwrite_and_rename_rollback() {
     driver.write(fh_open, 0, b"updated").unwrap();
     driver.cleanup(fh_open).unwrap();
     driver.close(fh_open).unwrap();
+    driver.flush_coalescer().await;
     let ino_updated = routing_table.resolve_path("/empty.txt").unwrap();
     assert_eq!(routing_table.get_inode(ino_updated).unwrap().size, 7);
 
@@ -457,7 +509,7 @@ async fn test_streaming_striped_upload_rehydration_and_full_delete() {
 
     // Delete removes manifest + ALL 2 chunks + warning note
     driver.delete("/huge.bin").unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    driver.flush_coalescer().await;
     assert!(routing_table.resolve_path("/huge.bin").is_err());
     assert!(
         routing_table
