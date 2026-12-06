@@ -761,7 +761,11 @@ unsafe extern "system" fn cleanup_cb(
 
         const FSP_CLEANUP_DELETE: u32 = 0x01;
         if (flags & FSP_CLEANUP_DELETE) != 0 || ctx.delete_on_cleanup.load(Ordering::SeqCst) {
-            let _ = mount_ctx.driver.delete(&ctx.get_path());
+            if mount_ctx.driver.mark_delete_on_close(ctx.fh) {
+                let _ = mount_ctx.driver.cleanup(ctx.fh);
+            } else {
+                let _ = mount_ctx.driver.delete(&ctx.get_path());
+            }
         } else {
             let _ = mount_ctx.driver.cleanup(ctx.fh);
         }
@@ -931,13 +935,40 @@ unsafe extern "system" fn get_file_info_cb(
     }
 }
 
+fn filetime_to_rfc3339(ft: u64) -> Option<String> {
+    // 0 or u64::MAX means "do not change" in WinFsp SetBasicInfo.
+    if ft == 0 || ft == u64::MAX {
+        return None;
+    }
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    let unix_secs = ft.checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS)? / 10_000_000;
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    Some(format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z"))
+}
+
 unsafe extern "system" fn set_basic_info_cb(
     fs: *mut FspFileSystem,
     file_context: *mut c_void,
     file_attributes: u32,
     _creation_time: u64,
     _last_access_time: u64,
-    _last_write_time: u64,
+    last_write_time: u64,
     _change_time: u64,
     file_info: *mut FspFsctlFileInfo,
 ) -> i32 {
@@ -947,6 +978,10 @@ unsafe extern "system" fn set_basic_info_cb(
         }
         let mount_ctx = &*((*fs).user_context as *const MountContext);
         let ctx = &*(file_context as *const WinFspFileContext);
+
+        mount_ctx
+            .driver
+            .set_basic_info_mtime(ctx.fh, filetime_to_rfc3339(last_write_time));
 
         if !file_info.is_null() {
             let res = mount_ctx
@@ -1627,6 +1662,11 @@ impl WinFspMountGuard {
                         }
                     }
                 }
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                tokio::task::block_in_place(|| handle.block_on(self.driver.flush_coalescer()));
+            } else {
+                self.driver.block_on_flush_coalescer();
             }
             self.driver.unmount()?;
             if is_drive_letter_mount(&self.options.mount_point) {

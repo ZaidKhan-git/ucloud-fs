@@ -11,7 +11,137 @@ use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 use crate::error::VfsError;
-use crate::network::limiter::{MultiTierLimiter, QuotaCost};
+use crate::network::limiter::{MultiTierLimiter, OpKind, ProviderRateProfile, QuotaCost};
+use crate::network::provider::{BatchDeleteItem, BatchDeleteResult, BatchDeleteStatus};
+
+fn parse_retry_after(response: &Response) -> Option<Duration> {
+    response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|val| val.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+fn is_google_rate_limit_403(body: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    val.get("error")
+        .and_then(|e| e.get("errors"))
+        .and_then(|arr| arr.as_array())
+        .is_some_and(|errors| {
+            errors.iter().any(|item| {
+                matches!(
+                    item.get("reason").and_then(|r| r.as_str()),
+                    Some("userRateLimitExceeded" | "rateLimitExceeded")
+                )
+            })
+        })
+}
+
+fn parse_google_batch_parts(
+    chunk: &[BatchDeleteItem],
+    content_type: &str,
+    body: &str,
+) -> Vec<BatchDeleteResult> {
+    let boundary = content_type
+        .split(';')
+        .find_map(|part| {
+            let p = part.trim();
+            p.strip_prefix("boundary=")
+                .map(|b| b.trim_matches('"').to_string())
+        })
+        .unwrap_or_default();
+
+    let mut results: Vec<Option<BatchDeleteStatus>> = vec![None; chunk.len()];
+    if !boundary.is_empty() {
+        let marker = format!("--{boundary}");
+        let mut fallback_idx = 0usize;
+        for raw_part in body.split(&marker) {
+            let part = raw_part.trim();
+            if part.is_empty() || part == "--" {
+                continue;
+            }
+            // Extract Content-ID: <response-item-N> if present, else positional.
+            let mut idx_opt: Option<usize> = None;
+            let mut http_status: Option<u16> = None;
+            let mut retry_after: Option<Duration> = None;
+            let mut inner_body = String::new();
+            let mut in_inner_body = false;
+            let mut seen_http_line = false;
+
+            for line in part.lines() {
+                let l = line.trim_end_matches('\r');
+                if !seen_http_line {
+                    if let Some(rest) = l.to_ascii_lowercase().strip_prefix("content-id:") {
+                        let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+                        if let Ok(n) = digits.parse::<usize>() {
+                            idx_opt = Some(n);
+                        }
+                    } else if l.starts_with("HTTP/") {
+                        seen_http_line = true;
+                        http_status = l
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|s| s.parse::<u16>().ok());
+                    }
+                } else if !in_inner_body {
+                    if l.is_empty() {
+                        in_inner_body = true;
+                    } else if let Some(ra) = l.to_ascii_lowercase().strip_prefix("retry-after:")
+                        && let Ok(secs) = ra.trim().parse::<u64>()
+                    {
+                        retry_after = Some(Duration::from_secs(secs));
+                    }
+                } else {
+                    inner_body.push_str(l);
+                }
+            }
+
+            let target_idx = idx_opt.unwrap_or(fallback_idx);
+            fallback_idx += 1;
+            if let Some(slot) = results.get_mut(target_idx) {
+                let st = match http_status {
+                    Some(200 | 202 | 204 | 404) => BatchDeleteStatus::Ok,
+                    Some(429 | 500..=599) => BatchDeleteStatus::Retryable {
+                        retry_after,
+                        error: format!("Google batch HTTP {}", http_status.unwrap_or(0)),
+                    },
+                    Some(403) if is_google_rate_limit_403(&inner_body) => {
+                        BatchDeleteStatus::Retryable {
+                            retry_after,
+                            error: "Google batch 403 rateLimitExceeded".to_string(),
+                        }
+                    }
+                    Some(code) => BatchDeleteStatus::Permanent {
+                        error: format!("Google batch HTTP {code}: {inner_body}"),
+                    },
+                    None => BatchDeleteStatus::Retryable {
+                        retry_after: None,
+                        error: "Missing HTTP status in Google batch part".to_string(),
+                    },
+                };
+                *slot = Some(st);
+            }
+        }
+    }
+
+    chunk
+        .iter()
+        .enumerate()
+        .map(|(i, item)| BatchDeleteResult {
+            remote_id: item.remote_id.clone(),
+            status: results
+                .get(i)
+                .and_then(|s| s.clone())
+                .unwrap_or(BatchDeleteStatus::Retryable {
+                    retry_after: None,
+                    error: "Missing part in Google batch response".to_string(),
+                }),
+        })
+        .collect()
+}
 
 /// Configuration for exponential backoff and jitter.
 #[derive(Debug, Clone)]
@@ -307,51 +437,91 @@ impl GoogleDriveClient {
         F: Fn(Arc<Client>) -> Fut,
         Fut: std::future::Future<Output = Result<Response, reqwest::Error>>,
     {
+        let op_kind = match cost {
+            QuotaCost::FilesCreate | QuotaCost::FilesUpdate => OpKind::Mutation,
+            _ => OpKind::Read,
+        };
+        self.execute_request_kind(account_id, cost, op_kind, build_and_send)
+            .await
+    }
+
+    /// Dispatches an HTTP request with explicit Read vs Mutation bucket routing, AIMD throttling,
+    /// and strict Google 403 `reason` classification.
+    pub async fn execute_request_kind<F, Fut>(
+        &self,
+        account_id: &str,
+        cost: QuotaCost,
+        op_kind: OpKind,
+        build_and_send: F,
+    ) -> Result<Response, VfsError>
+    where
+        F: Fn(Arc<Client>) -> Fut,
+        Fut: std::future::Future<Output = Result<Response, reqwest::Error>>,
+    {
         let mut attempt = 0;
         loop {
-            // 1. Acquire admission budget (holds concurrency permit until dropped)
-            let permit_guard = self.limiter.acquire_budget(account_id, cost).await?;
+            let permit_guard = self
+                .limiter
+                .acquire_budget_for(account_id, cost, op_kind, ProviderRateProfile::GoogleDrive)
+                .await?;
 
-            // 2. Dispatch the network call
             let result = build_and_send(Arc::clone(&self.client)).await;
 
             match result {
                 Ok(response) => {
                     let status = response.status();
                     if status.is_success() || status.as_u16() == 308 {
-                        // Success or Resumable Upload 308 Resume Incomplete:
-                        // permit guard drops when returned or consumed
+                        if op_kind == OpKind::Mutation {
+                            self.limiter
+                                .record_mutation_success(account_id, ProviderRateProfile::GoogleDrive);
+                        }
                         return Ok(response);
                     }
 
+                    let retry_after = parse_retry_after(&response);
+                    let err_body = if status == StatusCode::FORBIDDEN
+                        || !(status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                    {
+                        response.text().await.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+
+                    let is_rate_limit_403 =
+                        status == StatusCode::FORBIDDEN && is_google_rate_limit_403(&err_body);
                     let is_retryable = status == StatusCode::TOO_MANY_REQUESTS
-                        || status.is_server_error();
+                        || status.is_server_error()
+                        || is_rate_limit_403;
 
                     if is_retryable && attempt < self.backoff_config.max_attempts {
-                        let backoff = self.calculate_backoff(Some(&response), attempt);
+                        let backoff = if op_kind == OpKind::Mutation
+                            && (status == StatusCode::TOO_MANY_REQUESTS || is_rate_limit_403)
+                        {
+                            self.limiter.record_mutation_throttle(
+                                account_id,
+                                ProviderRateProfile::GoogleDrive,
+                                retry_after,
+                            )
+                        } else {
+                            let b = retry_after.unwrap_or_else(|| self.calculate_backoff(None, attempt));
+                            self.limiter.trip_account_cooldown(account_id, b).await;
+                            b
+                        };
                         warn!(
                             account = %account_id,
                             status = %status,
                             attempt = attempt + 1,
                             backoff_ms = backoff.as_millis(),
-                            "Google API throttled or error; tripping cooldown and backing off"
+                            "Google API throttled or error; backing off"
                         );
 
-                        // Trip account cooldown so concurrent tasks pause
-                        self.limiter.trip_account_cooldown(account_id, backoff).await;
-
-                        // Explicitly drop permit guard before sleeping to free concurrency slot
                         drop(permit_guard);
-
                         tokio::time::sleep(backoff).await;
                         attempt += 1;
                         continue;
                     }
 
-                    // Explicitly drop guard on terminal failure
                     drop(permit_guard);
-
-                    let err_body = response.text().await.unwrap_or_default();
                     return match status {
                         StatusCode::NOT_FOUND => Err(VfsError::NotFound(format!(
                             "Google Drive resource not found ({status}): {err_body}"
@@ -709,6 +879,139 @@ impl GoogleDriveClient {
         Ok(folder.id)
     }
 
+    /// Uploads a small file (`<= 5 MB`) in a single `multipart/related` HTTP request,
+    /// embedding `modifiedTime` directly so no follow-up `PATCH` is needed.
+    pub async fn upload_single_shot(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        metadata: &GoogleFileInput,
+        data: Bytes,
+        modified_time_rfc3339: Option<&str>,
+    ) -> Result<String, VfsError> {
+        let url = format!(
+            "{}/upload/drive/v3/files?uploadType=multipart&fields=id",
+            self.upload_base_url
+        );
+        let token_header = format!("Bearer {access_token}");
+        let boundary = format!("ucloud_{}", uuid::Uuid::new_v4().simple());
+
+        let mut meta_val = serde_json::to_value(metadata).map_err(|e| {
+            VfsError::InternalFault(format!("Failed to serialize multipart metadata: {e}"))
+        })?;
+        if let (Some(mtime), Some(obj)) = (modified_time_rfc3339, meta_val.as_object_mut()) {
+            obj.insert(
+                "modifiedTime".to_string(),
+                serde_json::Value::String(mtime.to_string()),
+            );
+        }
+        let meta_json = serde_json::to_string(&meta_val).map_err(|e| {
+            VfsError::InternalFault(format!("Failed to serialize multipart JSON: {e}"))
+        })?;
+
+        let mut body = Vec::with_capacity(meta_json.len() + data.len() + 256);
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Type: application/json; charset=UTF-8\r\n\r\n");
+        body.extend_from_slice(meta_json.as_bytes());
+        body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
+        body.extend_from_slice(&data);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let content_type = format!("multipart/related; boundary={boundary}");
+        let payload = Bytes::from(body);
+
+        let resp = self
+            .execute_request_kind(account_id, QuotaCost::FilesCreate, OpKind::Mutation, |client| {
+                let u = url.clone();
+                let auth = token_header.clone();
+                let ct = content_type.clone();
+                let b = payload.clone();
+                async move {
+                    client
+                        .post(&u)
+                        .header(AUTHORIZATION, auth)
+                        .header(CONTENT_TYPE, ct)
+                        .body(b)
+                        .send()
+                        .await
+                }
+            })
+            .await?;
+
+        #[derive(Deserialize)]
+        struct UploadResp {
+            id: String,
+        }
+        let parsed: UploadResp = resp.json().await.map_err(|e| {
+            VfsError::InternalFault(format!("Failed to parse single-shot upload response: {e}"))
+        })?;
+        Ok(parsed.id)
+    }
+
+    /// Batch-deletes up to 100 Google Drive items per `POST /batch/drive/v3` `multipart/mixed` request.
+    pub async fn delete_batch(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        items: &[BatchDeleteItem],
+    ) -> Result<Vec<BatchDeleteResult>, VfsError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}/batch/drive/v3", self.base_url);
+        let token_header = format!("Bearer {access_token}");
+        let mut all_results = Vec::with_capacity(items.len());
+
+        for chunk in items.chunks(100) {
+            let boundary = format!("batch_{}", uuid::Uuid::new_v4().simple());
+            let mut body = Vec::with_capacity(chunk.len() * 256);
+            for (idx, item) in chunk.iter().enumerate() {
+                body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                body.extend_from_slice(b"Content-Type: application/http\r\n");
+                body.extend_from_slice(format!("Content-ID: <item-{idx}>\r\n\r\n").as_bytes());
+                body.extend_from_slice(
+                    format!("DELETE /drive/v3/files/{} HTTP/1.1\r\n", item.remote_id).as_bytes(),
+                );
+                body.extend_from_slice(format!("Authorization: Bearer {access_token}\r\n\r\n").as_bytes());
+            }
+            body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+            let ct = format!("multipart/mixed; boundary={boundary}");
+            let payload = Bytes::from(body);
+            let cost = QuotaCost::Custom((chunk.len() as u32).saturating_mul(50).min(1_000));
+
+            let resp = self
+                .execute_request_kind(account_id, cost, OpKind::Mutation, |client| {
+                    let u = url.clone();
+                    let auth = token_header.clone();
+                    let ctype = ct.clone();
+                    let b = payload.clone();
+                    async move {
+                        client
+                            .post(&u)
+                            .header(AUTHORIZATION, auth)
+                            .header(CONTENT_TYPE, ctype)
+                            .body(b)
+                            .send()
+                            .await
+                    }
+                })
+                .await?;
+
+            let resp_ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let resp_text = resp.text().await.unwrap_or_default();
+            all_results.extend(parse_google_batch_parts(chunk, &resp_ct, &resp_text));
+        }
+
+        Ok(all_results)
+    }
+
     /// Initiates a Resumable Upload session for a file or chunk.
     pub async fn initiate_resumable_upload(
         &self,
@@ -775,7 +1078,7 @@ impl GoogleDriveClient {
         let session_url = session_uri.to_string();
 
         let resp = self
-            .execute_request(account_id, QuotaCost::MediaStream, |client| {
+            .execute_request_kind(account_id, QuotaCost::MediaStream, OpKind::Mutation, |client| {
                 let u = session_url.clone();
                 let range = content_range.clone();
                 let body = chunk.clone();

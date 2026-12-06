@@ -50,7 +50,30 @@ struct ResumableInitiateResponder {
 }
 
 impl Respond for ResumableInitiateResponder {
-    fn respond(&self, _request: &Request) -> ResponseTemplate {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if request.url.query().unwrap_or("").contains("uploadType=multipart") {
+            let fid = format!("gd_ss_{}", self.storage.next_file_id.fetch_add(1, Ordering::SeqCst));
+            let raw = &request.body;
+            let payload = raw
+                .windows(4)
+                .enumerate()
+                .filter(|(_, w)| *w == b"\r\n\r\n")
+                .nth(1)
+                .map(|(idx, _)| {
+                    let start = idx + 4;
+                    let end = raw[start..]
+                        .windows(4)
+                        .position(|w| w == b"\r\n--")
+                        .map(|p| start + p)
+                        .unwrap_or(raw.len());
+                    raw[start..end].to_vec()
+                })
+                .unwrap_or_default();
+            self.storage.files.lock().unwrap().insert(fid.clone(), payload);
+            return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": fid
+            }));
+        }
         let session_id = format!("sess_{}", self.storage.next_file_id.fetch_add(1, Ordering::SeqCst));
         {
             let mut sessions = self.storage.sessions.lock().unwrap();
@@ -423,6 +446,7 @@ async fn test_vfs_full_lifecycle_stress() {
         // 6. close -> release handle
         driver.close(fh).expect("close write handle");
         driver.close(fh).expect("close handle");
+        driver.flush_coalescer().await;
 
         // Verify file exists in VFS and matches size
         let info = driver.get_file_info(&path).expect("get_file_info after commit");

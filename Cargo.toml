@@ -3,7 +3,7 @@ members = [".", "src-tauri"]
 
 [package]
 name = "ucloud-fs"
-version = "0.1.0"
+version = "3.1.0"
 edition = "2024"
 authors = ["ucloud-fs Team"]
 description = "Unified Cloud VFS Router in Rust with Zero Persistent Disk Cache"
@@ -21,6 +21,7 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+md-5 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 quick-xml = "0.37"

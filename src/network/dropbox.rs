@@ -13,7 +13,8 @@ use crate::network::client::{
     BackoffConfig, ChunkUploadResult, GoogleAbout, GoogleChangeItem, GoogleChangesList,
     GoogleFileInput, GoogleFileList, GoogleFileMetadata, GoogleStorageQuota, GoogleUser,
 };
-use crate::network::limiter::{MultiTierLimiter, QuotaCost};
+use crate::network::limiter::{MultiTierLimiter, OpKind, ProviderRateProfile, QuotaCost};
+use crate::network::provider::{BatchDeleteItem, BatchDeleteResult, BatchDeleteStatus};
 
 const DEFAULT_RPC_BASE_URL: &str = "https://api.dropboxapi.com/2";
 const DEFAULT_CONTENT_BASE_URL: &str = "https://content.dropboxapi.com/2";
@@ -141,10 +142,33 @@ impl DropboxClient {
         })
     }
 
+    #[must_use]
+    pub fn limiter(&self) -> &Arc<MultiTierLimiter> {
+        &self.limiter
+    }
+
     async fn execute_request<F, Fut>(
         &self,
         account_id: &str,
         cost: QuotaCost,
+        make_req: F,
+    ) -> Result<Response, VfsError>
+    where
+        F: FnMut(Client) -> Fut,
+        Fut: std::future::Future<Output = Result<Response, reqwest::Error>>,
+    {
+        let op_kind = match cost {
+            QuotaCost::FilesCreate | QuotaCost::FilesUpdate => OpKind::Mutation,
+            _ => OpKind::Read,
+        };
+        self.execute_request_kind(account_id, cost, op_kind, make_req).await
+    }
+
+    async fn execute_request_kind<F, Fut>(
+        &self,
+        account_id: &str,
+        cost: QuotaCost,
+        op_kind: OpKind,
         mut make_req: F,
     ) -> Result<Response, VfsError>
     where
@@ -154,11 +178,18 @@ impl DropboxClient {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let _permit = self.limiter.acquire_budget(account_id, cost).await?;
+            let _permit = self
+                .limiter
+                .acquire_budget_for(account_id, cost, op_kind, ProviderRateProfile::Dropbox)
+                .await?;
             match make_req(self.http.clone()).await {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
+                        if op_kind == OpKind::Mutation {
+                            self.limiter
+                                .record_mutation_success(account_id, ProviderRateProfile::Dropbox);
+                        }
                         return Ok(resp);
                     }
                     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
@@ -171,12 +202,22 @@ impl DropboxClient {
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| s.parse::<u64>().ok())
                             .map(Duration::from_secs);
-                        let exp = self.backoff.base_ms.saturating_mul(2u64.saturating_pow(attempt - 1));
-                        let jitter: u64 = rand::thread_rng().gen_range(0..=150);
-                        let wait = retry_after
-                            .unwrap_or_else(|| Duration::from_millis((exp + jitter).min(self.backoff.max_backoff_ms)));
+                        let wait = if op_kind == OpKind::Mutation && status == StatusCode::TOO_MANY_REQUESTS {
+                            self.limiter.record_mutation_throttle(
+                                account_id,
+                                ProviderRateProfile::Dropbox,
+                                retry_after,
+                            )
+                        } else {
+                            let exp = self.backoff.base_ms.saturating_mul(2u64.saturating_pow(attempt - 1));
+                            let jitter: u64 = rand::thread_rng().gen_range(0..=150);
+                            let w = retry_after.unwrap_or_else(|| {
+                                Duration::from_millis((exp + jitter).min(self.backoff.max_backoff_ms))
+                            });
+                            self.limiter.trip_account_cooldown(account_id, w).await;
+                            w
+                        };
                         warn!(account = %account_id, status = %status, attempt, "Dropbox retry backoff");
-                        self.limiter.trip_account_cooldown(account_id, wait).await;
                         drop(_permit);
                         tokio::time::sleep(wait).await;
                         continue;
@@ -455,11 +496,11 @@ impl DropboxClient {
         account_id: &str,
         access_token: &str,
         name: &str,
-        _parent_id: Option<&str>,
+        parent_id: Option<&str>,
     ) -> Result<String, VfsError> {
         let url = format!("{}/files/create_folder_v2", self.rpc_base_url);
         let auth = format!("Bearer {access_token}");
-        let path = if name.starts_with('/') { name.to_string() } else { format!("/{name}") };
+        let path = dropbox_target_path(parent_id, name);
         let body = serde_json::json!({ "path": path, "autorename": false });
         let resp = self
             .execute_request(account_id, QuotaCost::FilesCreate, |c| {
@@ -517,7 +558,8 @@ impl DropboxClient {
             .json()
             .await
             .map_err(|e| VfsError::InternalFault(format!("Failed to parse Dropbox session_id: {e}")))?;
-        let target_path = format!("/{}", metadata.name.trim_start_matches('/'));
+        let parent = metadata.parents.as_ref().and_then(|p| p.first()).map(String::as_str);
+        let target_path = dropbox_target_path(parent, &metadata.name);
         info!(account = %account_id, "Initiated Dropbox upload session");
         Ok(format!("{SESSION_PREFIX}{}|{target_path}|{access_token}", s.session_id))
     }
@@ -549,7 +591,7 @@ impl DropboxClient {
             })
             .to_string();
             let resp = self
-                .execute_request(account_id, QuotaCost::MediaStream, |c| {
+                .execute_request_kind(account_id, QuotaCost::MediaStream, OpKind::Mutation, |c| {
                     let u = url.clone();
                     let a = auth.clone();
                     let arg = api_arg.clone();
@@ -579,7 +621,7 @@ impl DropboxClient {
             })
             .to_string();
             let _ = self
-                .execute_request(account_id, QuotaCost::MediaStream, |c| {
+                .execute_request_kind(account_id, QuotaCost::MediaStream, OpKind::Mutation, |c| {
                     let u = url.clone();
                     let a = auth.clone();
                     let arg = api_arg.clone();
@@ -610,6 +652,166 @@ impl DropboxClient {
     ) -> Result<ChunkUploadResult, VfsError> {
         self.upload_resumable_chunk_opt(account_id, session_uri, chunk, start_byte, end_byte, Some(total_size))
             .await
+    }
+
+    /// Single-shot Dropbox upload (`<= 150 MB`) via `POST /2/files/upload`.
+    pub async fn upload_single_shot(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        metadata: &GoogleFileInput,
+        data: Bytes,
+        modified_time_rfc3339: Option<&str>,
+    ) -> Result<String, VfsError> {
+        let url = format!("{}/files/upload", self.content_base_url);
+        let auth = format!("Bearer {access_token}");
+        let parent = metadata.parents.as_ref().and_then(|p| p.first()).map(String::as_str);
+        let target_path = dropbox_target_path(parent, &metadata.name);
+        let mut arg_obj = serde_json::json!({
+            "path": target_path,
+            "mode": "overwrite",
+            "autorename": false,
+        });
+        if let (Some(mtime), Some(obj)) = (modified_time_rfc3339, arg_obj.as_object_mut()) {
+            obj.insert(
+                "client_modified".to_string(),
+                serde_json::Value::String(mtime.to_string()),
+            );
+        }
+        let api_arg = arg_obj.to_string();
+
+        let resp = self
+            .execute_request_kind(account_id, QuotaCost::FilesCreate, OpKind::Mutation, |c| {
+                let u = url.clone();
+                let a = auth.clone();
+                let arg = api_arg.clone();
+                let b = data.clone();
+                async move {
+                    c.post(&u)
+                        .header(AUTHORIZATION, a)
+                        .header("Dropbox-API-Arg", arg)
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .body(b)
+                        .send()
+                        .await
+                }
+            })
+            .await?;
+
+        let meta: DropboxMetadata = resp.json().await.map_err(|e| {
+            VfsError::InternalFault(format!("Failed to parse Dropbox single-shot upload: {e}"))
+        })?;
+        Ok(if meta.id.is_empty() { target_path } else { meta.id })
+    }
+
+    /// Batch-deletes up to 1,000 Dropbox paths per `POST /2/files/delete_batch` call.
+    pub async fn delete_batch(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        items: &[BatchDeleteItem],
+    ) -> Result<Vec<BatchDeleteResult>, VfsError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start_url = format!("{}/files/delete_batch", self.rpc_base_url);
+        let check_url = format!("{}/files/delete_batch/check", self.rpc_base_url);
+        let auth = format!("Bearer {access_token}");
+        let mut all_results = Vec::with_capacity(items.len());
+
+        for chunk in items.chunks(1000) {
+            let entries: Vec<serde_json::Value> = chunk
+                .iter()
+                .map(|item| serde_json::json!({ "path": item.remote_id }))
+                .collect();
+            let body = serde_json::json!({ "entries": entries });
+
+            let resp = self
+                .execute_request_kind(account_id, QuotaCost::FilesUpdate, OpKind::Mutation, |c| {
+                    let u = start_url.clone();
+                    let a = auth.clone();
+                    let b = body.clone();
+                    async move { c.post(&u).header(AUTHORIZATION, a).json(&b).send().await }
+                })
+                .await?;
+
+            let mut val: serde_json::Value = resp.json().await.map_err(|e| {
+                VfsError::InternalFault(format!("Failed to parse Dropbox delete_batch response: {e}"))
+            })?;
+
+            if val.get(".tag").and_then(|t| t.as_str()) == Some("async_job_id")
+                && let Some(job_id) = val.get("async_job_id").and_then(|j| j.as_str()).map(str::to_string)
+            {
+                let check_body = serde_json::json!({ "async_job_id": job_id });
+                for _ in 0..30 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let c_resp = self
+                        .execute_request_kind(account_id, QuotaCost::FilesGet, OpKind::Read, |c| {
+                            let u = check_url.clone();
+                            let a = auth.clone();
+                            let b = check_body.clone();
+                            async move { c.post(&u).header(AUTHORIZATION, a).json(&b).send().await }
+                        })
+                        .await?;
+                    val = c_resp.json().await.map_err(|e| {
+                        VfsError::InternalFault(format!("Failed to parse Dropbox delete_batch/check: {e}"))
+                    })?;
+                    if val.get(".tag").and_then(|t| t.as_str()) != Some("in_progress") {
+                        break;
+                    }
+                }
+            }
+
+            let entries_arr = val.get("entries").and_then(|e| e.as_array());
+            for (idx, item) in chunk.iter().enumerate() {
+                let status = match entries_arr.and_then(|arr| arr.get(idx)) {
+                    Some(entry) => {
+                        let tag = entry.get(".tag").and_then(|t| t.as_str()).unwrap_or("");
+                        if tag == "success" {
+                            BatchDeleteStatus::Ok
+                        } else {
+                            let err_str = entry.to_string();
+                            if err_str.contains("not_found") {
+                                BatchDeleteStatus::Ok
+                            } else if err_str.contains("too_many_requests")
+                                || err_str.contains("too_many_write_operations")
+                            {
+                                BatchDeleteStatus::Retryable {
+                                    retry_after: None,
+                                    error: err_str,
+                                }
+                            } else {
+                                BatchDeleteStatus::Permanent { error: err_str }
+                            }
+                        }
+                    }
+                    None => BatchDeleteStatus::Retryable {
+                        retry_after: None,
+                        error: "Dropbox delete_batch job did not return entry status".to_string(),
+                    },
+                };
+                all_results.push(BatchDeleteResult {
+                    remote_id: item.remote_id.clone(),
+                    status,
+                });
+            }
+        }
+        Ok(all_results)
+    }
+}
+
+fn dropbox_target_path(parent_id: Option<&str>, name: &str) -> String {
+    let clean_name = name.trim_start_matches('/');
+    match parent_id {
+        Some(p) if p.starts_with('/') => {
+            let trimmed = p.trim_end_matches('/');
+            if trimmed.is_empty() {
+                format!("/{clean_name}")
+            } else {
+                format!("{trimmed}/{clean_name}")
+            }
+        }
+        _ => format!("/{clean_name}"),
     }
 }
 

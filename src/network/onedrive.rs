@@ -13,7 +13,8 @@ use crate::network::client::{
     BackoffConfig, ChunkUploadResult, GoogleAbout, GoogleChangeItem, GoogleChangesList,
     GoogleFileInput, GoogleFileList, GoogleFileMetadata, GoogleStorageQuota, GoogleUser,
 };
-use crate::network::limiter::{MultiTierLimiter, QuotaCost};
+use crate::network::limiter::{MultiTierLimiter, OpKind, ProviderRateProfile, QuotaCost};
+use crate::network::provider::{BatchDeleteItem, BatchDeleteResult, BatchDeleteStatus};
 
 const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
@@ -160,10 +161,33 @@ impl OneDriveClient {
         })
     }
 
+    #[must_use]
+    pub fn limiter(&self) -> &Arc<MultiTierLimiter> {
+        &self.limiter
+    }
+
     async fn execute_request<F, Fut>(
         &self,
         account_id: &str,
         cost: QuotaCost,
+        make_req: F,
+    ) -> Result<Response, VfsError>
+    where
+        F: FnMut(Client) -> Fut,
+        Fut: std::future::Future<Output = Result<Response, reqwest::Error>>,
+    {
+        let op_kind = match cost {
+            QuotaCost::FilesCreate | QuotaCost::FilesUpdate => OpKind::Mutation,
+            _ => OpKind::Read,
+        };
+        self.execute_request_kind(account_id, cost, op_kind, make_req).await
+    }
+
+    async fn execute_request_kind<F, Fut>(
+        &self,
+        account_id: &str,
+        cost: QuotaCost,
+        op_kind: OpKind,
         mut make_req: F,
     ) -> Result<Response, VfsError>
     where
@@ -173,11 +197,18 @@ impl OneDriveClient {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let _permit = self.limiter.acquire_budget(account_id, cost).await?;
+            let _permit = self
+                .limiter
+                .acquire_budget_for(account_id, cost, op_kind, ProviderRateProfile::OneDrive)
+                .await?;
             match make_req(self.http.clone()).await {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() || status.as_u16() == 308 {
+                        if op_kind == OpKind::Mutation {
+                            self.limiter
+                                .record_mutation_success(account_id, ProviderRateProfile::OneDrive);
+                        }
                         return Ok(resp);
                     }
                     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
@@ -190,12 +221,22 @@ impl OneDriveClient {
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| s.parse::<u64>().ok())
                             .map(Duration::from_secs);
-                        let exp = self.backoff.base_ms.saturating_mul(2u64.saturating_pow(attempt - 1));
-                        let jitter: u64 = rand::thread_rng().gen_range(0..=150);
-                        let wait = retry_after
-                            .unwrap_or_else(|| Duration::from_millis((exp + jitter).min(self.backoff.max_backoff_ms)));
+                        let wait = if op_kind == OpKind::Mutation && status == StatusCode::TOO_MANY_REQUESTS {
+                            self.limiter.record_mutation_throttle(
+                                account_id,
+                                ProviderRateProfile::OneDrive,
+                                retry_after,
+                            )
+                        } else {
+                            let exp = self.backoff.base_ms.saturating_mul(2u64.saturating_pow(attempt - 1));
+                            let jitter: u64 = rand::thread_rng().gen_range(0..=150);
+                            let w = retry_after.unwrap_or_else(|| {
+                                Duration::from_millis((exp + jitter).min(self.backoff.max_backoff_ms))
+                            });
+                            self.limiter.trip_account_cooldown(account_id, w).await;
+                            w
+                        };
                         warn!(account = %account_id, status = %status, attempt, "OneDrive retry backoff");
-                        self.limiter.trip_account_cooldown(account_id, wait).await;
                         drop(_permit);
                         tokio::time::sleep(wait).await;
                         continue;
@@ -535,7 +576,7 @@ impl OneDriveClient {
         };
         let url = session_uri.to_string();
         let resp = self
-            .execute_request(account_id, QuotaCost::MediaStream, |c| {
+            .execute_request_kind(account_id, QuotaCost::MediaStream, OpKind::Mutation, |c| {
                 let u = url.clone();
                 let r = content_range.clone();
                 let b = chunk.clone();
@@ -567,6 +608,141 @@ impl OneDriveClient {
     ) -> Result<ChunkUploadResult, VfsError> {
         self.upload_resumable_chunk_opt(account_id, session_uri, chunk, start_byte, end_byte, Some(total_size))
             .await
+    }
+
+    /// Single-shot small-file upload (`<= 4 MB`) via `PUT /me/drive/...:/content`.
+    pub async fn upload_single_shot(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        metadata: &GoogleFileInput,
+        data: Bytes,
+        _modified_time_rfc3339: Option<&str>,
+    ) -> Result<String, VfsError> {
+        let parent_seg = metadata
+            .parents
+            .as_ref()
+            .and_then(|p| p.first())
+            .map(|pid| format!("items/{pid}:/{}:/content", metadata.name))
+            .unwrap_or_else(|| format!("root:/{}:/content", metadata.name));
+        let url = format!("{}/me/drive/{parent_seg}", self.base_url);
+        let auth = format!("Bearer {access_token}");
+        let resp = self
+            .execute_request_kind(account_id, QuotaCost::FilesCreate, OpKind::Mutation, |c| {
+                let u = url.clone();
+                let a = auth.clone();
+                let b = data.clone();
+                async move {
+                    c.put(&u)
+                        .header(AUTHORIZATION, a)
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .body(b)
+                        .send()
+                        .await
+                }
+            })
+            .await?;
+
+        #[derive(Deserialize)]
+        struct ItemResp {
+            id: String,
+        }
+        let parsed: ItemResp = resp.json().await.map_err(|e| {
+            VfsError::InternalFault(format!("Failed to parse OneDrive single-shot response: {e}"))
+        })?;
+        Ok(parsed.id)
+    }
+
+    /// Batch-deletes up to 20 OneDrive items per `POST /$batch` Graph request.
+    pub async fn delete_batch(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        items: &[BatchDeleteItem],
+    ) -> Result<Vec<BatchDeleteResult>, VfsError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}/$batch", self.base_url);
+        let auth = format!("Bearer {access_token}");
+        let mut all_results = Vec::with_capacity(items.len());
+
+        for chunk in items.chunks(20) {
+            let requests: Vec<serde_json::Value> = chunk
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    serde_json::json!({
+                        "id": idx.to_string(),
+                        "method": "DELETE",
+                        "url": format!("/me/drive/items/{}", item.remote_id),
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({ "requests": requests });
+
+            let resp = self
+                .execute_request_kind(account_id, QuotaCost::FilesUpdate, OpKind::Mutation, |c| {
+                    let u = url.clone();
+                    let a = auth.clone();
+                    let p = payload.clone();
+                    async move { c.post(&u).header(AUTHORIZATION, a).json(&p).send().await }
+                })
+                .await?;
+
+            #[derive(Deserialize)]
+            struct BatchItemResp {
+                id: String,
+                status: u16,
+                #[serde(default)]
+                headers: Option<std::collections::HashMap<String, String>>,
+            }
+            #[derive(Deserialize)]
+            struct BatchResp {
+                responses: Vec<BatchItemResp>,
+            }
+            let parsed: BatchResp = resp.json().await.map_err(|e| {
+                VfsError::InternalFault(format!("Failed to parse OneDrive $batch response: {e}"))
+            })?;
+
+            let mut by_idx: Vec<Option<BatchDeleteStatus>> = vec![None; chunk.len()];
+            for r in parsed.responses {
+                if let Ok(idx) = r.id.parse::<usize>()
+                    && let Some(slot) = by_idx.get_mut(idx)
+                {
+                    let retry_after = r.headers.as_ref().and_then(|h| {
+                        h.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                            .and_then(|(_, v)| v.parse::<u64>().ok())
+                            .map(Duration::from_secs)
+                    });
+                    let st = match r.status {
+                        200 | 202 | 204 | 404 => BatchDeleteStatus::Ok,
+                        429 | 500..=599 => BatchDeleteStatus::Retryable {
+                            retry_after,
+                            error: format!("OneDrive $batch HTTP {}", r.status),
+                        },
+                        code => BatchDeleteStatus::Permanent {
+                            error: format!("OneDrive $batch HTTP {code}"),
+                        },
+                    };
+                    *slot = Some(st);
+                }
+            }
+            for (idx, item) in chunk.iter().enumerate() {
+                all_results.push(BatchDeleteResult {
+                    remote_id: item.remote_id.clone(),
+                    status: by_idx
+                        .get(idx)
+                        .and_then(|s| s.clone())
+                        .unwrap_or(BatchDeleteStatus::Retryable {
+                            retry_after: None,
+                            error: "Missing item in OneDrive $batch response".to_string(),
+                        }),
+                });
+            }
+        }
+        Ok(all_results)
     }
 }
 

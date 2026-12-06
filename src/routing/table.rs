@@ -176,6 +176,40 @@ impl InMemoryRoutingTable {
         Ok(entries)
     }
 
+    /// Returns true if any surviving (non-deleted) entry under `dir_path` belongs to `account_id`.
+    /// Follows the Strict Single-Guard Rule (never holds two DashMap guards simultaneously).
+    #[must_use]
+    pub fn has_account_entries_under(&self, dir_path: &str, account_id: &str) -> bool {
+        let Ok(root_ino) = self.resolve_path(dir_path) else {
+            return false;
+        };
+        let mut stack = vec![root_ino];
+        while let Some(ino) = stack.pop() {
+            let children = {
+                let Some(node) = self.inodes.get(&ino) else {
+                    continue;
+                };
+                if ino != root_ino {
+                    let belongs = match &node.location {
+                        StorageLocation::SingleAccount { account_id: acc, .. } => acc == account_id,
+                        StorageLocation::StripedManifest {
+                            manifest_account_id,
+                            ..
+                        } => manifest_account_id == account_id,
+                        StorageLocation::VirtualDirectory
+                        | StorageLocation::VirtualWarningNote { .. } => false,
+                    };
+                    if belongs {
+                        return true;
+                    }
+                }
+                node.children.clone()
+            };
+            stack.extend(children);
+        }
+        false
+    }
+
     /// Generates a clean abbreviation for an account ID:
     /// e.g. "alice.work@gmail.com" -> "alice.work", "acc_b" -> "acc_b".
     #[must_use]

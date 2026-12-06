@@ -321,6 +321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut custom_secret = None;
             let mut provider = ProviderKind::GoogleDrive;
             let mut use_default_app = false;
+            let mut superuser_alias: Option<String> = None;
             let mut i = 2;
             while i < args.len() {
                 if args[i] == "--client-id" && i + 1 < args.len() {
@@ -335,11 +336,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else if args[i] == "--use-default-app" || args[i] == "--no-credentials" {
                     use_default_app = true;
                     i += 1;
+                } else if args[i] == "--superuser" && i + 1 < args.len() {
+                    superuser_alias = Some(args[i + 1].clone());
+                    i += 2;
                 } else {
                     i += 1;
                 }
             }
-            cmd_login(provider, custom_id, custom_secret, use_default_app).await?;
+            cmd_login(provider, custom_id, custom_secret, use_default_app, superuser_alias).await?;
         }
         "set-credentials" | "set-client" | "config-credentials" => {
             let mut custom_id = None;
@@ -518,10 +522,36 @@ async fn save_vault_credentials(creds: &[AccountCredentials]) -> Result<(), VfsE
 
 async fn cmd_login(
     provider: ProviderKind,
-    custom_id: Option<String>,
-    custom_secret: Option<String>,
+    mut custom_id: Option<String>,
+    mut custom_secret: Option<String>,
     use_default_app: bool,
+    superuser_alias: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if provider == ProviderKind::GoogleDrive
+        && custom_id.is_none()
+        && let Some(alias) = superuser_alias
+            .clone()
+            .or_else(|| std::env::var("UCLOUD_SUPERUSER").ok())
+            .filter(|s| !s.trim().is_empty())
+    {
+        let pass = if let Ok(p) = std::env::var("UCLOUD_SUPERUSER_PASS")
+            && !p.trim().is_empty()
+        {
+            p
+        } else {
+            use std::io::Write;
+            print!("Enter superuser password: ");
+            std::io::stdout().flush().ok();
+            let mut input = String::new();
+            std::io::stdin().read_line(&mut input)?;
+            input
+        };
+        let (sid, ssec) =
+            ucloud_fs::security::oauth::unlock_superuser_google_oauth(alias.trim(), pass.trim())
+                .map_err(VfsError::PermissionDenied)?;
+        custom_id = Some(sid);
+        custom_secret = Some(ssec);
+    }
     println!(
         "\n================================================================================"
     );

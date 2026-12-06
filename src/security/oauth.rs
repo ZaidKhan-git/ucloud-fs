@@ -233,13 +233,13 @@ pub async fn capture_loopback_code(
                 VfsError::PermissionDenied("Missing authorization code in OAuth redirect".to_string())
             })?;
 
-            let success_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
-                <html><head><title>ucloud-fs Authentication Successful</title></head>\
-                <body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;text-align:center;padding:60px;background:#f8fafc;color:#1e293b;'>\
-                <div style='max-width:480px;margin:0 auto;background:#fff;padding:40px;border-radius:12px;box-shadow:0 4px 6px -1px rgba(0,0,0,0.1);'>\
-                <h2 style='color:#059669;margin-top:0;'>Authentication Successful!</h2>\
-                <p style='color:#64748b;line-height:1.6;'>Your Google Drive account has been securely linked to <strong>ucloud-fs</strong>.</p>\
-                <p style='font-size:14px;color:#94a3b8;'>You may now close this browser tab and return to the terminal.</p>\
+            let success_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                <!DOCTYPE html><html><head><meta charset='utf-8'><title>UcloudFS — Authentication Successful</title></head>\
+                <body style='margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#000000;color:#ffffff;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif;text-align:center;'>\
+                <div style='padding:24px;'>\
+                <h1 style='margin:0 0 12px 0;font-size:22px;font-weight:600;letter-spacing:-0.01em;color:#ffffff;'>Authentication Successful</h1>\
+                <p style='margin:0 0 8px 0;font-size:14px;color:#a1a1aa;'>Your cloud storage account was successfully authenticated with UcloudFS.</p>\
+                <p style='margin:0;font-size:13px;color:#71717a;'>You can now close this page.</p>\
                 </div></body></html>";
 
             let _ = socket.write_all(success_resp.as_bytes()).await;
@@ -501,9 +501,57 @@ fn parse_google_oauth_dotenv(contents: &str) -> (Option<String>, Option<String>)
     (id, secret)
 }
 
+#[derive(Deserialize)]
+struct SealedOAuthPayload {
+    id: String,
+    secret: String,
+}
+
+/// Argon2id + ChaCha20-Poly1305 encrypted built-in Google OAuth credentials.
+/// Contains `[16B salt][12B nonce][ciphertext + 16B tag]` — zero plaintext secrets.
+const SUPERUSER_GOOGLE_OAUTH_BLOB: &[u8] = &[
+    188, 210, 160, 51, 16, 162, 146, 8, 25, 130, 206, 165, 4, 214, 101, 97, 104, 236, 123, 236,
+    226, 115, 142, 94, 137, 8, 115, 187, 243, 227, 51, 89, 165, 234, 220, 26, 153, 89, 33, 116,
+    149, 236, 80, 190, 0, 71, 34, 201, 131, 181, 172, 100, 72, 239, 81, 228, 189, 64, 119, 179,
+    63, 82, 172, 94, 99, 23, 190, 155, 181, 83, 60, 114, 21, 213, 179, 86, 148, 72, 150, 39,
+    174, 0, 49, 188, 136, 128, 220, 135, 100, 2, 72, 134, 107, 208, 201, 172, 147, 78, 152, 86,
+    123, 152, 45, 193, 141, 212, 252, 61, 177, 72, 154, 224, 237, 114, 37, 186, 76, 24, 50, 67,
+    199, 95, 118, 9, 88, 37, 138, 161, 130, 243, 152, 133, 232, 204, 202, 136, 43, 132, 28, 156,
+    9, 139, 79, 249, 59, 57, 206, 26, 34, 114, 166, 239, 33, 39, 147, 26, 185, 93, 171, 204,
+    212, 123, 6, 106, 90, 99, 100, 78, 86, 38, 142, 220,
+];
+
+/// Decrypts an Argon2id + ChaCha20-Poly1305 OAuth credential blob using `alias` and `password`.
+pub fn decrypt_oauth_blob(blob: &[u8], alias: &str, password: &str) -> Result<(String, String), String> {
+    let a = alias.trim();
+    if a.is_empty() || password.is_empty() {
+        return Err("Superuser alias and password are required.".to_string());
+    }
+    let mut combined = Zeroizing::new(format!("{a}:{password}"));
+    let mut decrypted = Zeroizing::new(
+        crate::security::vault::unseal_bytes(
+            blob,
+            &combined,
+            crate::security::vault::KeyDerivationParams::default(),
+        )
+        .map_err(|_| "Invalid superuser alias or password.".to_string())?,
+    );
+    combined.zeroize();
+    let parsed: SealedOAuthPayload = serde_json::from_slice(&decrypted)
+        .map_err(|_| "Failed to parse decrypted OAuth payload.".to_string())?;
+    decrypted.zeroize();
+    Ok((parsed.id, parsed.secret))
+}
+
+/// Unlocks the built-in encrypted Google OAuth credentials for an authorized superuser.
+pub fn unlock_superuser_google_oauth(alias: &str, password: &str) -> Result<(String, String), String> {
+    decrypt_oauth_blob(SUPERUSER_GOOGLE_OAUTH_BLOB, alias, password)
+}
+
 #[cfg(test)]
 mod dotenv_tests {
-    use super::parse_google_oauth_dotenv;
+    use super::{decrypt_oauth_blob, parse_google_oauth_dotenv, unlock_superuser_google_oauth};
+    use crate::security::vault::{seal_bytes, KeyDerivationParams};
 
     #[test]
     fn test_parse_google_oauth_dotenv() {
@@ -511,5 +559,16 @@ mod dotenv_tests {
         let (id, sec) = parse_google_oauth_dotenv(sample);
         assert_eq!(id.as_deref(), Some("id-123"));
         assert_eq!(sec.as_deref(), Some("sec-456"));
+    }
+
+    #[test]
+    fn test_synthetic_oauth_blob_roundtrip_and_rejection() {
+        let json = br#"{"id":"synthetic-id","secret":"synthetic-secret"}"#;
+        let blob = seal_bytes(json, "test-alias:test-pass", KeyDerivationParams::default()).unwrap();
+        let (id, sec) = decrypt_oauth_blob(&blob, "test-alias", "test-pass").unwrap();
+        assert_eq!(id, "synthetic-id");
+        assert_eq!(sec, "synthetic-secret");
+        assert!(decrypt_oauth_blob(&blob, "test-alias", "wrong-pass").is_err());
+        assert!(unlock_superuser_google_oauth("wrong-alias", "wrong-pass").is_err());
     }
 }

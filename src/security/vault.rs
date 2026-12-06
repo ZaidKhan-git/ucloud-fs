@@ -134,10 +134,10 @@ impl KeyDerivationParams {
     }
 }
 
-/// Encrypts account credentials into a single encrypted binary payload.
+/// Encrypts raw bytes using Argon2id + ChaCha20-Poly1305.
 /// Format: `[16-byte salt][12-byte nonce][ciphertext + 16-byte Poly1305 tag]`.
-pub fn encrypt_credentials(
-    credentials: &[AccountCredentials],
+pub fn seal_bytes(
+    plaintext: &[u8],
     passphrase: &str,
     params: KeyDerivationParams,
 ) -> Result<Vec<u8>, VfsError> {
@@ -170,16 +170,11 @@ pub fn encrypt_credentials(
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
 
-    let mut plaintext_json = serde_json::to_vec(credentials)
-        .map_err(|e| VfsError::InternalFault(format!("Failed to serialize credentials: {}", e)))?;
-
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&derived_key));
     let ciphertext = cipher
-        .encrypt(nonce, plaintext_json.as_ref())
+        .encrypt(nonce, plaintext)
         .map_err(|_| VfsError::InternalFault("AEAD encryption failed".to_string()))?;
 
-    // Zeroize intermediate plaintext bytes immediately
-    plaintext_json.zeroize();
     derived_key.zeroize();
 
     let mut payload = Vec::with_capacity(SALT_LEN + NONCE_LEN + ciphertext.len());
@@ -190,12 +185,12 @@ pub fn encrypt_credentials(
     Ok(payload)
 }
 
-/// Decrypts a binary payload into a list of account credentials.
-pub fn decrypt_credentials(
+/// Decrypts a payload produced by [`seal_bytes`].
+pub fn unseal_bytes(
     payload: &[u8],
     passphrase: &str,
     params: KeyDerivationParams,
-) -> Result<Vec<AccountCredentials>, VfsError> {
+) -> Result<Vec<u8>, VfsError> {
     if payload.len() < (SALT_LEN + NONCE_LEN + 16) {
         return Err(VfsError::PermissionDenied(
             "Encrypted vault payload is corrupted or truncated".to_string(),
@@ -225,17 +220,38 @@ pub fn decrypt_credentials(
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&derived_key));
     let nonce = Nonce::from_slice(nonce_bytes);
 
-    let mut decrypted = cipher
+    let decrypted = cipher
         .decrypt(nonce, ciphertext)
         .map_err(|_| VfsError::PermissionDenied("Authentication failed or corrupted ciphertext".to_string()))?;
 
     derived_key.zeroize();
+    Ok(decrypted)
+}
 
+/// Encrypts account credentials into a single encrypted binary payload.
+/// Format: `[16-byte salt][12-byte nonce][ciphertext + 16-byte Poly1305 tag]`.
+pub fn encrypt_credentials(
+    credentials: &[AccountCredentials],
+    passphrase: &str,
+    params: KeyDerivationParams,
+) -> Result<Vec<u8>, VfsError> {
+    let mut plaintext_json = serde_json::to_vec(credentials)
+        .map_err(|e| VfsError::InternalFault(format!("Failed to serialize credentials: {}", e)))?;
+    let res = seal_bytes(&plaintext_json, passphrase, params);
+    plaintext_json.zeroize();
+    res
+}
+
+/// Decrypts a binary payload into a list of account credentials.
+pub fn decrypt_credentials(
+    payload: &[u8],
+    passphrase: &str,
+    params: KeyDerivationParams,
+) -> Result<Vec<AccountCredentials>, VfsError> {
+    let mut decrypted = unseal_bytes(payload, passphrase, params)?;
     let credentials: Vec<AccountCredentials> = serde_json::from_slice(&decrypted)
         .map_err(|_| VfsError::PermissionDenied("Failed to parse decrypted credentials".to_string()))?;
-
     decrypted.zeroize();
-
     Ok(credentials)
 }
 

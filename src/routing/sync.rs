@@ -183,7 +183,10 @@ impl DeltaSyncEngine {
         let key = (account_id.to_string(), file_id.to_string());
         if let Some(entry) = self.recent_local_mutations.get(&key) {
             let (kind, instant) = *entry.value();
-            if kind == expected_kind && instant.elapsed() < Self::SELF_ECHO_TTL {
+            if (kind == expected_kind
+                || (expected_kind == LocalMutationKind::Upsert && kind == LocalMutationKind::Delete))
+                && instant.elapsed() < Self::SELF_ECHO_TTL
+            {
                 return true;
             }
         }

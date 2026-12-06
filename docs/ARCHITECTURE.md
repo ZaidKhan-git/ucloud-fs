@@ -1,4 +1,4 @@
-# UcloudFS v3.0.4 Architecture
+# UcloudFS v3.1.0 Architecture
 
 ## 1. High-Level Overview
 
@@ -45,12 +45,13 @@ flowchart TB
 ## 2. Core Subsystems
 
 ### 2.1 Virtual Filesystem & Memory Management (`src/vfs/`, `src/stream/`)
-- **`UcloudFsDriver` (`src/vfs/driver.rs`)**: Translates WinFsp IRPs (`open`, `read`, `create`, `write`, `cleanup`, `rename`, `delete`, `create_directory`) into lock-free async operations without writing files to local disk.
+- **`UcloudFsDriver` (`src/vfs/driver.rs`)**: Translates WinFsp IRPs (`open`, `read`, `create`, `write`, `set_basic_info`, `cleanup`, `rename`, `delete`, `create_directory`) into lock-free async operations without writing files to local disk.
+- **`MutationCoalescer` (`src/routing/coalescer.rs`)**: Background `mpsc` actor owned by `UcloudFsDriver` providing write-behind micro-coalescing (`<= 4 MB` RAM-accounted single-shot uploads via `ProviderClient::upload_single_shot`), path barriers on `create`/`open`/`get_file_info`/`rename`, per-account folder collapse (`InMemoryRoutingTable::has_account_entries_under`), and native `ProviderClient::delete_batch` dispatch with `WinFspMountGuard` / `stop_mount` drain.
 - **`SharedBlockCache` + `MemoryBackpressureValve` (`src/stream/backpressure.rs`)**: Caches `512 KB` read blocks in RAM with paced 16-block readahead under a `150 MB` global ceiling (`DEFAULT_MAX_CEILING_BYTES`). `UcloudFsDriver::cached_ram_bytes()` reports `shared_block_cache.cached_bytes() + valve.current_usage()` to the Activity telemetry bar.
 - **Activity Deduplication**: `UcloudFsDriver::read()` calls `emit_access_event` only when `should_emit_read_access(offset, len, source.file_size)` is true (`> 64 KiB` read, or EOF for files `<= 64 KiB`), with a `15s` per-inode cooldown (`recent_access_events`) so Explorer directory scans and thumbnail probes do not flood the `100`-entry `AppState.events` ring buffer.
 
 ### 2.2 Multi-Cloud Dispatch & S3 Integration (`src/network/`)
-- **`ProviderClient` (`src/network/provider.rs`)**: Static-dispatch enum (`GoogleDrive`, `OneDrive`, `Dropbox`, `S3`, `Multi`) sharing `MultiTierLimiter` rate limiting (`src/network/limiter.rs`).
+- **`ProviderClient` (`src/network/provider.rs`)**: Static-dispatch enum (`GoogleDrive`, `OneDrive`, `Dropbox`, `S3`, `Multi`) sharing split Read/Write `MultiTierLimiter` rate limiting (`src/network/limiter.rs`) with AIMD mutation pacing, lock-free `cooldown_until_ms`, and Google `403` `reason` classification.
 - **`S3Client` (`src/network/s3.rs`)**:
   - Uses `reqwest`, AWS SigV4 (`hmac`, `sha2`, `hex`), and `quick-xml` (no `aws-sdk-s3` dependency).
   - Buffers `< 5 MiB` inside `S3UploadSession` (`DashMap` keyed by `s3-session://<uuid>`) so `EphemeralWriteHandle`'s `4 MiB` flushes satisfy S3's `5 MiB` minimum `UploadPart` requirement; files `< 5 MiB` (including 0-byte files) commit via a single `PutObject`.
@@ -69,4 +70,4 @@ flowchart TB
   - OAuth providers poll `changes.list` via `DeltaSyncEngine` (serialized per-account via `poll_locks`, skipping `*.ucloud_manifest.json`, preserving `open_handles` and `30s` `SELF_ECHO_TTL`, and invalidating `SharedBlockCache` on remote edits/deletes).
   - S3 accounts reconcile on `Sync Now` via a single `ListObjectsV2` pass that updates `used_bytes` and prunes deleted keys (`InMemoryRoutingTable::prune_account_missing_keys`).
 - **Account Health & Concurrent Refresh**: `refresh_account_statuses` runs under `refresh_lock` using `tokio::task::JoinSet`, renews expiring OAuth tokens in a single `save_vault_creds` write, and tracks `healthy`, `last_error`, and `last_synced_unix` per account.
-- **Credential Vault & OAuth Loading (`src/security/vault.rs`, `src/security/oauth.rs`)**: Desktop GUI encrypts `vault.enc` with Windows DPAPI (`UCLOUD_DPAPI_V1:`); CLI supports DPAPI (`UCLOUD_DPAPI_V1\0`) or `Argon2id` + `ChaCha20-Poly1305` (`UCLOUD_PASSPHRASE`) with `ZeroizeOnDrop`. Account linking (`add_account`, `add_s3_account`) is guarded by `ensure_unmounted` while mounted. Default Google OAuth credentials are never hardcoded in public source; they are loaded at runtime from `UCLOUD_GOOGLE_CLIENT_ID` / `UCLOUD_GOOGLE_CLIENT_SECRET` (process env or local `.env` via `load_google_oauth_from_env()`), and OAuth flows can be cancelled mid-flight via `cancel_oauth` (`watch::Sender<bool>`).
+- **Credential Vault & OAuth Loading (`src/security/vault.rs`, `src/security/oauth.rs`)**: Desktop GUI encrypts `vault.enc` with Windows DPAPI (`UCLOUD_DPAPI_V1:`); CLI supports DPAPI (`UCLOUD_DPAPI_V1\0`) or `Argon2id` + `ChaCha20-Poly1305` (`UCLOUD_PASSPHRASE`) with `ZeroizeOnDrop`. Account linking (`add_account`, `add_s3_account`) is guarded by `ensure_unmounted` while mounted. Users bring their own OAuth credentials (or maintainers use `Argon2id` + `ChaCha20-Poly1305` sealed `unlock_superuser_google_oauth` via GUI Developer Unlock / CLI `--superuser`), and OAuth/mount flows can be cancelled mid-flight via `cancel_oauth` / `cancel_mount` (`watch::Sender<bool>`).

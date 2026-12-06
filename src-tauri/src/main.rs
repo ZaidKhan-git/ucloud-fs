@@ -2,7 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io::ErrorKind;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +26,7 @@ use ucloud_fs::routing::table::{hydrate_account_into_table, StorageBreakdown};
 use ucloud_fs::routing::InMemoryRoutingTable;
 use ucloud_fs::security::oauth::{
     capture_loopback_code, exchange_code_for_tokens, generate_csrf_state, generate_pkce,
-    load_google_oauth_from_env, provider_oauth_endpoints, refresh_access_token, url_encode,
+    provider_oauth_endpoints, refresh_access_token, unlock_superuser_google_oauth, url_encode,
     AccountTokenManager,
 };
 use ucloud_fs::security::session::SessionController;
@@ -60,12 +60,19 @@ struct TelemetrySnapshot {
     session_elapsed_secs: u64,
     recent_events: Vec<String>,
     breakdown: StorageBreakdown,
+    pending_uploads: usize,
+    pending_deletes: usize,
+    throttled_accounts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct BackendState {
     accounts: Vec<AccountInfo>,
     is_mounted: bool,
+    is_mounting: bool,
+    mount_pages_loaded: u32,
+    mount_files_loaded: u64,
+    mount_elapsed_secs: u64,
     drive_letter: String,
     volume_label: String,
     enable_striping: bool,
@@ -90,8 +97,19 @@ struct MountRuntime {
     session: Arc<SessionController>,
 }
 
+struct MountAttempt {
+    id: u64,
+    cancel_tx: watch::Sender<bool>,
+    pages_loaded: Arc<AtomicU32>,
+    files_loaded: Arc<AtomicU64>,
+    started_at: Instant,
+}
+
 struct AppState {
     mount: tokio::sync::Mutex<Option<MountRuntime>>,
+    mount_op_lock: tokio::sync::Mutex<()>,
+    mount_attempt: Mutex<Option<MountAttempt>>,
+    next_mount_id: AtomicU64,
     cached_accounts: Mutex<Vec<AccountInfo>>,
     events: Arc<Mutex<VecDeque<String>>>,
     refresh_lock: tokio::sync::Mutex<()>,
@@ -104,6 +122,9 @@ impl AppState {
     fn new() -> Self {
         Self {
             mount: tokio::sync::Mutex::new(None),
+            mount_op_lock: tokio::sync::Mutex::new(()),
+            mount_attempt: Mutex::new(None),
+            next_mount_id: AtomicU64::new(1),
             cached_accounts: Mutex::new(Vec::new()),
             events: Arc::new(Mutex::new(VecDeque::with_capacity(100))),
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -188,24 +209,53 @@ fn build_provider_client_for_cred(
     }
 }
 
+async fn wait_for_cancel(rx: &mut Option<watch::Receiver<bool>>) {
+    match rx {
+        Some(r) => {
+            if *r.borrow() {
+                return;
+            }
+            let _ = r.changed().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn hydrate_provider(
     client: &ProviderClient,
     account_id: &str,
     access_token: &str,
     default_limit: u64,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+    pages_loaded: Option<&AtomicU32>,
+    files_loaded: Option<&AtomicU64>,
 ) -> Result<HydratedAccountData, String> {
-    let about = client.get_about(account_id, access_token).await.map_err(|e| e.to_string())?;
-    let start_page_token = client
-        .get_start_page_token(account_id, access_token)
-        .await
-        .map_err(|e| e.to_string())?;
+    let about = tokio::select! {
+        biased;
+        _ = wait_for_cancel(&mut cancel_rx) => return Err("Mount cancelled".to_string()),
+        res = client.get_about(account_id, access_token) => res.map_err(|e| e.to_string())?,
+    };
+    let start_page_token = tokio::select! {
+        biased;
+        _ = wait_for_cancel(&mut cancel_rx) => return Err("Mount cancelled".to_string()),
+        res = client.get_start_page_token(account_id, access_token) => res.map_err(|e| e.to_string())?,
+    };
     let mut files = Vec::new();
     let mut page_token: Option<String> = None;
     loop {
-        let page = client
-            .list_files_page(account_id, access_token, page_token.as_deref(), 1000)
-            .await
-            .map_err(|e| e.to_string())?;
+        let page = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => return Err("Mount cancelled".to_string()),
+            res = client.list_files_page(account_id, access_token, page_token.as_deref(), 1000) => {
+                res.map_err(|e| e.to_string())?
+            }
+        };
+        if let Some(p) = pages_loaded {
+            p.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(f) = files_loaded {
+            f.fetch_add(page.files.len() as u64, Ordering::Relaxed);
+        }
         files.extend(page.files);
         match page.next_page_token {
             Some(next) if !next.is_empty() => page_token = Some(next),
@@ -469,11 +519,30 @@ async fn get_state(state: State<'_, AppState>) -> Result<BackendState, String> {
         .cloned()
         .collect();
 
+    let (is_mounting, mount_pages_loaded, mount_files_loaded, mount_elapsed_secs) = {
+        let g = state.mount_attempt.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = g.as_ref() {
+            (
+                true,
+                a.pages_loaded.load(Ordering::Relaxed),
+                a.files_loaded.load(Ordering::Relaxed),
+                a.started_at.elapsed().as_secs(),
+            )
+        } else {
+            (false, 0, 0, 0)
+        }
+    };
+
     let mount_guard = state.mount.lock().await;
     if let Some(m) = mount_guard.as_ref() {
+        let cstats = m.driver.coalescer_stats();
         Ok(BackendState {
             accounts,
             is_mounted: true,
+            is_mounting: false,
+            mount_pages_loaded: 0,
+            mount_files_loaded: 0,
+            mount_elapsed_secs: 0,
             drive_letter: m.drive_letter.clone(),
             volume_label: m.volume_label.clone(),
             enable_striping: m.enable_striping,
@@ -486,17 +555,28 @@ async fn get_state(state: State<'_, AppState>) -> Result<BackendState, String> {
                 session_elapsed_secs: m.session.elapsed().as_secs(),
                 recent_events: events,
                 breakdown: m.routing_table.storage_breakdown(),
+                pending_uploads: cstats.pending_uploads,
+                pending_deletes: cstats.pending_deletes,
+                throttled_accounts: m.driver.throttled_accounts(),
             },
         })
     } else {
         Ok(BackendState {
             accounts,
             is_mounted: false,
+            is_mounting,
+            mount_pages_loaded,
+            mount_files_loaded,
+            mount_elapsed_secs,
             drive_letter: "X:".to_string(),
             volume_label: "CloudPool".to_string(),
             enable_striping: false,
             high_security_mode: false,
-            status_banner: "Ready".to_string(),
+            status_banner: if is_mounting {
+                "Connecting...".to_string()
+            } else {
+                "Ready".to_string()
+            },
             telemetry: TelemetrySnapshot {
                 ram_used_bytes: 0,
                 ram_ceiling_bytes: MemoryBackpressureValve::DEFAULT_MAX_CEILING_BYTES,
@@ -504,6 +584,9 @@ async fn get_state(state: State<'_, AppState>) -> Result<BackendState, String> {
                 session_elapsed_secs: 0,
                 recent_events: events,
                 breakdown: StorageBreakdown::default(),
+                pending_uploads: 0,
+                pending_deletes: 0,
+                throttled_accounts: Vec::new(),
             },
         })
     }
@@ -512,6 +595,33 @@ async fn get_state(state: State<'_, AppState>) -> Result<BackendState, String> {
 #[tauri::command]
 async fn refresh_accounts(state: State<'_, AppState>) -> Result<(), String> {
     refresh_account_statuses(&state, true).await?;
+    Ok(())
+}
+
+struct MountAttemptGuard<'a> {
+    state: &'a AppState,
+    id: u64,
+}
+
+impl Drop for MountAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.state.mount_attempt.lock()
+            && g.as_ref().is_some_and(|a| a.id == self.id)
+        {
+            *g = None;
+        }
+    }
+}
+
+#[tauri::command]
+async fn cancel_mount(state: State<'_, AppState>) -> Result<(), String> {
+    let tx_opt = {
+        let g = state.mount_attempt.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|a| a.cancel_tx.clone())
+    };
+    if let Some(tx) = tx_opt {
+        let _ = tx.send(true);
+    }
     Ok(())
 }
 
@@ -525,8 +635,8 @@ async fn mount_drive(
     routing_mode: RoutingMode,
     priority_order: Option<Vec<String>>,
 ) -> Result<(), String> {
-    let mut guard = state.mount.lock().await;
-    if guard.is_some() {
+    let _op_guard = state.mount_op_lock.lock().await;
+    if state.mount.lock().await.is_some() {
         return Err("Drive is already mounted".to_string());
     }
     let mut creds = load_vault_creds()?;
@@ -534,18 +644,50 @@ async fn mount_drive(
         return Err("No linked accounts found. Link an account in the Accounts tab first.".to_string());
     }
 
+    let attempt_id = state.next_mount_id.fetch_add(1, Ordering::Relaxed);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let pages_loaded = Arc::new(AtomicU32::new(0));
+    let files_loaded = Arc::new(AtomicU64::new(0));
+    {
+        let mut g = state.mount_attempt.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(MountAttempt {
+            id: attempt_id,
+            cancel_tx,
+            pages_loaded: Arc::clone(&pages_loaded),
+            files_loaded: Arc::clone(&files_loaded),
+            started_at: Instant::now(),
+        });
+    }
+    let _attempt_guard = MountAttemptGuard {
+        state: &state,
+        id: attempt_id,
+    };
+
     let http_client = reqwest::Client::new();
     let now_unix = now_unix_secs();
 
     for cred in &mut creds {
+        if *cancel_rx.borrow() {
+            return Err("Mount cancelled".to_string());
+        }
         if cred.provider != ProviderKind::S3
             && now_unix >= cred.expires_at_unix.saturating_sub(60)
             && let (Some(cid), csec) = (cred.client_id.clone(), cred.client_secret.clone().unwrap_or_default())
         {
             let (_, token_ep, _) = provider_oauth_endpoints(cred.provider);
-            if let Ok(refreshed) = refresh_access_token(&http_client, token_ep, &cid, &csec, &cred.refresh_token).await {
-                cred.access_token = refreshed.access_token;
-                cred.expires_at_unix = now_unix + refreshed.expires_in;
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Err("Mount cancelled".to_string());
+                    }
+                }
+                res = refresh_access_token(&http_client, token_ep, &cid, &csec, &cred.refresh_token) => {
+                    if let Ok(refreshed) = res {
+                        cred.access_token = refreshed.access_token;
+                        cred.expires_at_unix = now_unix + refreshed.expires_in;
+                    }
+                }
             }
         }
     }
@@ -590,6 +732,9 @@ async fn mount_drive(
     let mut hyd_set = JoinSet::new();
     for cred in creds.clone() {
         let client_c = client.clone();
+        let cancel_c = cancel_rx.clone();
+        let pages_c = Arc::clone(&pages_loaded);
+        let files_c = Arc::clone(&files_loaded);
         let default_limit = cred
             .s3_quota_bytes
             .unwrap_or(if cred.provider == ProviderKind::S3 {
@@ -598,16 +743,39 @@ async fn mount_drive(
                 15 * 1024 * 1024 * 1024
             });
         hyd_set.spawn(async move {
-            let res = hydrate_provider(&client_c, &cred.account_id, &cred.access_token, default_limit).await;
+            let res = hydrate_provider(
+                &client_c,
+                &cred.account_id,
+                &cred.access_token,
+                default_limit,
+                Some(cancel_c),
+                Some(pages_c.as_ref()),
+                Some(files_c.as_ref()),
+            )
+            .await;
             (cred, default_limit, res)
         });
     }
 
     let mut healthy_accounts: Vec<(AccountCredentials, HydratedAccountData)> = Vec::new();
     let mut updated_cache: Vec<AccountInfo> = Vec::new();
-    while let Some(joined) = hyd_set.join_next().await {
-        if let Ok((cred, default_limit, res)) = joined {
-            match res {
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    hyd_set.abort_all();
+                    return Err("Mount cancelled".to_string());
+                }
+            }
+            joined = hyd_set.join_next() => {
+                let Some(joined) = joined else { break; };
+                if let Ok((cred, default_limit, res)) = joined {
+                    if *cancel_rx.borrow() {
+                        hyd_set.abort_all();
+                        return Err("Mount cancelled".to_string());
+                    }
+                    match res {
                 Ok(data) => {
                     updated_cache.push(AccountInfo {
                         account_id: cred.account_id.clone(),
@@ -620,20 +788,22 @@ async fn mount_drive(
                     });
                     healthy_accounts.push((cred, data));
                 }
-                Err(err) => {
-                    push_event(&state.events, format!("Skipped unhealthy account {}: {err}", cred.account_id));
-                    updated_cache.push(AccountInfo {
-                        account_id: cred.account_id.clone(),
-                        provider: cred.provider,
-                        used_bytes: 0,
-                        limit_bytes: default_limit,
-                        healthy: false,
-                        last_error: Some(err),
-                        last_synced_unix: Some(now_unix),
-                    });
+                    Err(err) => {
+                        push_event(&state.events, format!("Skipped unhealthy account {}: {err}", cred.account_id));
+                        updated_cache.push(AccountInfo {
+                            account_id: cred.account_id.clone(),
+                            provider: cred.provider,
+                            used_bytes: 0,
+                            limit_bytes: default_limit,
+                            healthy: false,
+                            last_error: Some(err),
+                            last_synced_unix: Some(now_unix),
+                        });
+                    }
                 }
             }
         }
+    }
     }
     *state.cached_accounts.lock().unwrap_or_else(|e| e.into_inner()) = updated_cache;
 
@@ -687,6 +857,10 @@ async fn mount_drive(
         driver.set_account_token(&cred.account_id, &cred.access_token);
     }
 
+    if *cancel_rx.borrow() {
+        return Err("Mount cancelled".to_string());
+    }
+
     let mount_guard = WinFspMountGuard::mount(
         Arc::clone(&driver),
         WinFspMountOptions {
@@ -729,7 +903,7 @@ async fn mount_drive(
                     continue;
                 };
                 if !poll_sync.has_start_page_token(acc_id) {
-                    if let Ok(data) = hydrate_provider(&poll_client, acc_id, &tok, 15 * 1024 * 1024 * 1024).await {
+                    if let Ok(data) = hydrate_provider(&poll_client, acc_id, &tok, 15 * 1024 * 1024 * 1024, None, None, None).await {
                         poll_placement.register_account(acc_id, data.storage_limit_bytes, data.storage_used_bytes);
                         poll_sync.set_start_page_token(acc_id, data.start_page_token.clone());
                         let _ = hydrate_account_into_table(&poll_rt, &data);
@@ -743,6 +917,7 @@ async fn mount_drive(
 
     push_event(&state.events, format!("Mounted Drive {drive_norm} ({volume_label})"));
 
+    let mut guard = state.mount.lock().await;
     *guard = Some(MountRuntime {
         drive_letter: drive_norm,
         volume_label,
@@ -764,6 +939,7 @@ async fn mount_drive(
 async fn stop_mount(state: &AppState) -> Option<String> {
     if let Some(rt) = state.mount.lock().await.take() {
         rt.poll_handle.abort();
+        rt.driver.flush_coalescer().await;
         let _ = rt.shutdown_tx.send(());
         return Some(rt.drive_letter);
     }
@@ -803,7 +979,7 @@ async fn sync_now(state: State<'_, AppState>) -> Result<String, String> {
 
     for (acc_id, prov) in &account_ids {
         let result: Result<(Option<u64>, usize, usize, usize), String> = if *prov == ProviderKind::S3 {
-            match hydrate_provider(&client, acc_id, "", DEFAULT_S3_QUOTA_BYTES).await {
+            match hydrate_provider(&client, acc_id, "", DEFAULT_S3_QUOTA_BYTES, None, None, None).await {
                 Ok(data) => {
                     let live_keys: HashSet<String> = data
                         .files
@@ -829,7 +1005,7 @@ async fn sync_now(state: State<'_, AppState>) -> Result<String, String> {
             match tok_res {
                 Ok(tok) => {
                     if !sync_engine.has_start_page_token(acc_id) {
-                        match hydrate_provider(&client, acc_id, &tok, 15 * 1024 * 1024 * 1024).await {
+                        match hydrate_provider(&client, acc_id, &tok, 15 * 1024 * 1024 * 1024, None, None, None).await {
                             Ok(data) => {
                                 placement_engine.register_account(acc_id, data.storage_limit_bytes, data.storage_used_bytes);
                                 sync_engine.set_start_page_token(acc_id, data.start_page_token.clone());
@@ -941,7 +1117,13 @@ async fn cancel_oauth(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 async fn ensure_unmounted(state: &AppState) -> Result<(), String> {
-    if state.mount.lock().await.is_some() {
+    if state.mount.lock().await.is_some()
+        || state
+            .mount_attempt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    {
         return Err("Disconnect the drive before connecting a new account.".to_string());
     }
     Ok(())
@@ -953,24 +1135,28 @@ async fn add_account(
     provider: ProviderKind,
     client_id: Option<String>,
     client_secret: Option<String>,
-    use_default_app: bool,
+    superuser_alias: Option<String>,
+    superuser_password: Option<String>,
 ) -> Result<String, String> {
     ensure_unmounted(&state).await?;
     if provider == ProviderKind::S3 {
         return Err("Use add_s3_account for S3-compatible storage.".to_string());
     }
+    let has_superuser = superuser_alias
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     if provider != ProviderKind::GoogleDrive
-        && (use_default_app || client_id.as_deref().unwrap_or("").trim().is_empty())
+        && (has_superuser || client_id.as_deref().unwrap_or("").trim().is_empty())
     {
         return Err(format!(
             "This feature is under production (official {:?} App IDs are pending). Provide your own Client ID.",
             provider
         ));
     }
-    let (cid, csec) = if provider == ProviderKind::GoogleDrive && use_default_app {
-        load_google_oauth_from_env().ok_or_else(|| {
-            "No default Google OAuth credentials configured. Add UCLOUD_GOOGLE_CLIENT_ID and UCLOUD_GOOGLE_CLIENT_SECRET to .env, or uncheck 'Use built-in app' and enter your own Client ID & Secret.".to_string()
-        })?
+    let (cid, csec) = if provider == ProviderKind::GoogleDrive && has_superuser {
+        let alias = superuser_alias.as_deref().unwrap_or("").trim();
+        let pass = superuser_password.as_deref().unwrap_or("").trim();
+        unlock_superuser_google_oauth(alias, pass)?
     } else {
         let cid = client_id
             .map(|s| s.trim().to_string())
@@ -1216,10 +1402,25 @@ fn open_external_url(url: String) -> Result<(), String> {
         "https://winfsp.dev/rel/",
         "https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section",
         "https://github.com/ZaidKhan-git/ucloud-fs",
+        "https://github.com/ZaidKhan-git/ucloud-fs#how-to-create-your-own-google-oauth-client-id--secret",
+        "https://github.com/ZaidKhan-git/ucloud-fs/blob/main/CONTRIBUTING.md",
     ];
     if !ALLOWED_URLS.contains(&url.as_str()) {
         return Err("Blocked unrecognized external URL".to_string());
     }
+    launch_browser_url(&url)
+}
+
+#[tauri::command]
+fn submit_feedback(message: String) -> Result<(), String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err("Please enter feedback before sending.".to_string());
+    }
+    let url = format!(
+        "https://github.com/ZaidKhan-git/ucloud-fs/issues/new?title=UcloudFS%20Feedback&body={}",
+        url_encode(trimmed)
+    );
     launch_browser_url(&url)
 }
 
@@ -1308,6 +1509,12 @@ async fn reset_app_data(state: State<'_, AppState>) -> Result<(), String> {
     {
         let _ = tx.send(true);
     }
+    if let Ok(g) = state.mount_attempt.lock()
+        && let Some(attempt) = g.as_ref()
+    {
+        let _ = attempt.cancel_tx.send(true);
+    }
+    let _op_guard = state.mount_op_lock.lock().await;
     let _ = stop_mount(&state).await;
     let _refresh_guard = state.refresh_lock.lock().await;
 
@@ -1445,7 +1652,20 @@ fn main() {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let st: State<'_, AppState> = app_handle.state();
-                            let _ = stop_mount(&st).await;
+                            if let Ok(mut g) = st.oauth_cancel.lock()
+                                && let Some((_, tx)) = g.take()
+                            {
+                                let _ = tx.send(true);
+                            }
+                            if let Ok(g) = st.mount_attempt.lock()
+                                && let Some(attempt) = g.as_ref()
+                            {
+                                let _ = attempt.cancel_tx.send(true);
+                            }
+                            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                                let _ = stop_mount(&st).await;
+                            })
+                            .await;
                             app_handle.exit(0);
                         });
                     }
@@ -1480,6 +1700,7 @@ fn main() {
             get_state,
             refresh_accounts,
             mount_drive,
+            cancel_mount,
             unmount_drive,
             sync_now,
             open_in_explorer,
@@ -1489,6 +1710,7 @@ fn main() {
             remove_account,
             check_dependencies,
             open_external_url,
+            submit_feedback,
             show_command_deck,
             reset_app_data,
         ])
