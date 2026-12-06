@@ -1,8 +1,8 @@
 # Software Requirements Document (SRD): `UcloudFS`
 
-**Version:** 3.0.4  
-**Date:** 2026-12-04  
-**Status:** v3.0.4 Released Baseline (Standalone MSVC CLI + Tauri 2 Command Deck) + Extended Roadmap
+**Version:** 3.1.0  
+**Date:** 2026-12-06  
+**Status:** v3.1.0 Released (Standalone MSVC CLI + Tauri 2 Command Deck)
 
 ---
 
@@ -79,7 +79,7 @@ Requirements are tagged as **`[v3.0.1 Implemented]`** or **`[Future Scope]`**.
 
 ### FR-1: Authentication & Credential Management
 - **FR-1.1 `[v3.0.1 Implemented]` OAuth 2.0 PKCE Loopback & Cancellation:** Authenticate Google Drive, OneDrive, and Dropbox accounts via local loopback HTTP listener and system browser, with mid-flight cancellation (`cancel_oauth`) in the GUI.
-- **FR-1.2 `[v3.0.1 Implemented]` Runtime `.env` & BYOC Credentials:** Load optional default Google OAuth credentials at runtime via `UCLOUD_GOOGLE_CLIENT_ID` / `UCLOUD_GOOGLE_CLIENT_SECRET` (`.env` or environment via `load_google_oauth_from_env()`), or accept custom Client ID / Client Secret in the UI and CLI (`set-credentials`). No personal OAuth secrets are hardcoded in public source.
+- **FR-1.2 `[v3.1.0 Implemented]` BYOC Credentials & Sealed Developer Unlock:** Accept custom Client ID / Client Secret in the UI and CLI (`login`, `set-credentials`), with optional `Argon2id` + `ChaCha20-Poly1305` sealed maintainer credentials (`unlock_superuser_google_oauth` via GUI **Developer Unlock** or CLI `--superuser`). No plaintext OAuth secrets are stored in public source.
 - **FR-1.3 `[v3.0.1 Implemented]` S3-Compatible Storage Linking:** Connect AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, and custom S3 endpoints from the Command Deck (`add_s3_account`) using SigV4 signing (`S3Client`).
 - **FR-1.4 `[v3.0.1 Implemented]` Mount-Time Account Linking Guard:** Prevent adding new OAuth or S3 accounts while the drive is mounted (`ensure_unmounted` in backend; `"Disconnect Drive to Add Accounts"` modal with `Go to Drive` in UI).
 - **FR-1.5 `[v3.0.1 Implemented]` Account Health & Concurrent Refresh:** Refresh account quotas and OAuth tokens concurrently (`JoinSet` under `refresh_lock`), surfacing `healthy`, `last_error`, and `last_synced_unix` per account and isolating unhealthy accounts during mounts/syncs.
@@ -105,7 +105,7 @@ Requirements are tagged as **`[v3.0.1 Implemented]`** or **`[Future Scope]`**.
 
 ### FR-5: Streaming Engine, Backpressure & Optional Offline Cache
 - **FR-5.1 `[v3.0.1 Implemented]` Sub-Second Progressive Read Streaming:** `SharedBlockCache` (512 KB blocks) + paced background read-ahead deliver instant playback/seeking without downloading entire files.
-- **FR-5.2 `[v3.0.1 Implemented]` Resumable Write Spooling & S3 Multipart Buffering:** `EphemeralWriteHandle` streams writes in memory-bounded chunks; `S3UploadSession` buffers `< 5 MiB` parts to satisfy S3 `UploadPart` minimums.
+- **FR-5.2 `[v3.1.0 Implemented]` Deferred Single-Shot Fast Path, `MutationCoalescer` & Resumable Streaming:** Small files (`<= 4 MB` RAM-accounted) defer initiation until `cleanup()` and upload in 1 HTTP request via `upload_single_shot`, while larger files stream via `EphemeralWriteHandle` / `S3UploadSession`; deletes coalesce through `MutationCoalescer` into native provider `delete_batch` calls with per-account folder collapse.
 - **FR-5.3 `[v3.0.1 Implemented]` Global RAM Backpressure:** `MemoryBackpressureValve` enforces a strict global streaming RAM ceiling (default **150 MB**) and reports live `cached_ram_bytes()` to the Activity tab.
 - **FR-5.4 `[Future Scope]` Opt-In Encrypted Local Cache / Offline Pinning:** Allow users to pin specific folders/files for offline access using an encrypted local cache.
 
@@ -140,7 +140,7 @@ Requirements are tagged as **`[v3.0.1 Implemented]`** or **`[Future Scope]`**.
 ## 6. Non-Functional Requirements (NFRs)
 
 - **NFR-1 Performance & Streaming Latency:** Sequential read TTFB < 1.0s under normal broadband; `SharedBlockCache` hit < 1 ms; global streaming RAM strictly bounded by `MemoryBackpressureValve` (150 MB default).
-- **NFR-2 Rate Limiting & Backoff:** `MultiTierLimiter` enforces per-account concurrency/QPS limits and exponential backoff on HTTP `429` / `5xx`.
+- **NFR-2 Rate Limiting & Backoff:** Split Read/Write `MultiTierLimiter` enforces high-concurrency read budgets alongside AIMD-paced per-provider mutation buckets, lock-free shared cooldown, and Google `403` `reason` classification.
 - **NFR-3 Reliability & Anti-Hang:** Bounded timeouts on WinFsp callbacks; zero production `unwrap()`/`expect()` panics across FFI boundaries.
 - **NFR-4 Maintainability & Modularity:** `ucloud-fs` core crate remains independent of the Tauri UI crate.
 
@@ -148,7 +148,7 @@ Requirements are tagged as **`[v3.0.1 Implemented]`** or **`[Future Scope]`**.
 
 ## 7. Verification & Acceptance Criteria
 
-- **Unit & Integration Suites (`cargo test -p ucloud-fs`):** 54 unit tests + 13 integration test suites (35 integration tests) covering `InMemoryRoutingTable`, `PlacementEngine`, `DeltaSyncEngine` (`wiremock` + `429` chaos), `MemoryBackpressureValve`, `SharedBlockCache`, striping rollback, `.env` OAuth parsing, and read-threshold activity filtering.
+- **Unit & Integration Suites (`cargo test -p ucloud-fs`):** 55 unit tests + 13 integration test suites covering `InMemoryRoutingTable`, `PlacementEngine` (including spillover), `MutationCoalescer` (`batch_and_throttle` single-shot/folder collapse/partial retry/AIMD), `DeltaSyncEngine` (`wiremock` + `429` chaos), `MemoryBackpressureValve`, `SharedBlockCache`, striping rollback, and WinFsp kernel mount.
 - **Frontend & Workspace Builds:** `npm --prefix ui run build` (`tsc && vite build`) and `cargo build --release --workspace`.
 
 ---

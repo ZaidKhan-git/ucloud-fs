@@ -1,4 +1,4 @@
-# UcloudFS (v3.0.4)
+# UcloudFS (v3.1.0)
 
 **Multi-Cloud Virtual Filesystem & Tauri 2 Command Deck** for Windows 11 / 10.
 
@@ -10,8 +10,12 @@
 
 - **Native Windows Drive (`X:\`) + Tauri 2 Command Deck**: Mounts as a real Explorer volume alongside a frameless Windows 11 Command Deck UI (`Drive`, `Accounts`, `Activity`, `Settings`) with Light/Dark themes, a 3-step first-launch Setup Wizard (with WinFsp/WebView2 downloaders), a `?` Help modal, Figma app/tray icon branding, a `380×500` System Tray Flyout, and single-instance background wakeup.
 - **Multi-Cloud & S3-Compatible Pooling**:
-  - **OAuth Providers**: Google Drive (1-click default app or custom Client ID/Secret with cancellable PKCE loopback), OneDrive, and Dropbox.
+  - **OAuth Providers**: Google Drive (custom Client ID/Secret or sealed Developer Unlock with cancellable PKCE loopback), OneDrive, and Dropbox.
   - **S3-Compatible Buckets**: AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, and custom endpoints via SigV4 + `quick-xml`, with automatic `>= 5 MiB` multipart buffering.
+- **Batch Mutations, Single-Shot Fast Paths & AIMD Rate Control**:
+  - **3-Stage `MutationCoalescer`**: Batches Explorer deletes into native provider batch APIs (Google Drive `/batch/drive/v3`, OneDrive `$batch`, Dropbox `delete_batch`, S3 `DeleteObjects`) with per-account folder collapse.
+  - **Single-Shot Small-File Uploads**: Buffers files `<= 4 MB` in RAM (`MemoryBackpressureValve`) and uploads metadata + content in 1 HTTP request, dropping cancelled temp files with 0 API calls.
+  - **Split Read/Write `MultiTierLimiter`**: Isolates high-concurrency media reads from AIMD-paced mutation buckets with shared cooldown and `PlacementEngine` spillover.
 - **Three Upload Routing Policies**:
   - **Most Free (Default)**: Routes new files to the healthy account with the largest free space (preserving parent-folder affinity).
   - **Round-Robin**: Distributes uploads evenly across healthy accounts.
@@ -92,7 +96,7 @@ Because `ucloud-fs` does not hardcode personal OAuth secrets in the public repos
      UCLOUD_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
      UCLOUD_GOOGLE_CLIENT_SECRET=your-client-secret
      ```
-   - **Option B (In-App / CLI):** Uncheck **Use built-in app** in the GUI's Google Drive sign-in form and paste your Client ID & Secret directly, or run `ucloud-fs.exe set-credentials`.
+   - **Option B (In-App / CLI):** Paste your Client ID & Secret directly in the GUI's Google Drive sign-in form, or run `ucloud-fs.exe login --provider google --client-id <ID> --client-secret <SECRET>` (maintainers can also use **Developer Unlock** in the GUI or `--superuser <ALIAS>` in the CLI).
 
 ---
 
@@ -117,7 +121,7 @@ Prerequisites:
 npm --prefix ui install
 npm --prefix ui run build
 
-# 2. Run all unit and integration tests (54 unit + 35 integration tests)
+# 2. Run all unit and integration tests (55 unit tests + 13 integration test suites)
 cargo test -p ucloud-fs
 
 # 3. Build optimized release binaries (CLI + Tauri 2 Desktop)
