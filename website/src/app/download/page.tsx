@@ -21,9 +21,14 @@ export default async function DownloadPage() {
       {/* Header + GitHub Star CTA */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-3xl font-extrabold tracking-tight text-[var(--text-primary)] sm:text-4xl">
-            Download UcloudFS
-          </h1>
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-3xl font-extrabold tracking-tight text-[var(--text-primary)] sm:text-4xl">
+              Download UcloudFS
+            </h1>
+            <span className="rounded-full border border-[var(--accent-primary)]/40 bg-[var(--tint-accent)] px-3 py-1 font-mono text-xs font-bold text-[var(--accent-primary)]">
+              {release.tagName}
+            </span>
+          </div>
           <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
             Version <span className="font-mono font-semibold text-[var(--text-primary)]">{release.tagName}</span> ·{" "}
             {formattedDate} · Windows 10 / 11 (x64)
@@ -46,9 +51,14 @@ export default async function DownloadPage() {
         {/* Desktop GUI */}
         <div className="flex min-w-0 flex-col justify-between gap-4 rounded-xl border border-[var(--accent-primary)] bg-[var(--bg-card)] p-5 sm:p-6">
           <div>
-            <h2 className="text-lg font-bold text-[var(--text-primary)]">
-              Desktop GUI (Command Deck)
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-lg font-bold text-[var(--text-primary)]">
+                Desktop GUI (Command Deck)
+              </h2>
+              <span className="rounded-md bg-[var(--tint-accent)] px-2 py-0.5 font-mono text-xs font-semibold text-[var(--accent-primary)]">
+                {release.tagName}
+              </span>
+            </div>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
               Tauri 2 frameless Command Deck, System Tray Flyout, and 3-step Setup Wizard.
               Statically linked MSVC binary (no VC++ Redistributable required).
@@ -70,9 +80,14 @@ export default async function DownloadPage() {
         {/* CLI */}
         <div className="flex min-w-0 flex-col justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5 sm:p-6">
           <div>
-            <h2 className="text-lg font-bold text-[var(--text-primary)]">
-              Command-Line Interface (CLI)
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-lg font-bold text-[var(--text-primary)]">
+                Command-Line Interface (CLI)
+              </h2>
+              <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2 py-0.5 font-mono text-xs font-semibold text-[var(--text-secondary)]">
+                {release.tagName}
+              </span>
+            </div>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
               Headless virtual drive mounting, OAuth login, Argon2id + ChaCha20-Poly1305 passphrase
               vault, and <code className="font-mono text-xs">--auto-chunk</code> striping.

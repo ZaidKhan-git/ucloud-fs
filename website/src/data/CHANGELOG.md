@@ -2,6 +2,19 @@
 
 All notable changes to `UcloudFS` are documented in this file.
 
+## [3.1.0] - 2026-12-06
+
+### Added
+- **Deferred Materialization & Single-Shot Upload Fast Path (`src/vfs/driver.rs`, `src/network/`):** Small files (`<= 4 MB` RAM-accounted under `MemoryBackpressureValve`) defer cloud session initiation until `cleanup()`, capture Windows `modifiedTime` via `set_basic_info_cb`, and upload in **1 HTTP request** via `ProviderClient::upload_single_shot` (Google Drive `multipart/related`, OneDrive `PUT /content`, Dropbox `/2/files/upload`, S3 `PutObject`). Pending handles deleted before `close()` drop with **0 API calls**; concurrent `mkdir` calls are deduplicated via `DashMap + Notify`.
+- **3-Stage `MutationCoalescer` & Native Batch Deletes (`src/routing/coalescer.rs`, `src/network/`):** Added an `mpsc`-backed coalescing actor with 350 ms idle / 1.5 s max latency / 500-item flush triggers, per-account folder collapse (`InMemoryRoutingTable::has_account_entries_under`), `DeltaSyncEngine` delete-tombstone self-echo protection, and native `ProviderClient::delete_batch` for Google Drive (`/batch/drive/v3`, 100/call), OneDrive (`$batch`, 20/call), Dropbox (`delete_batch`, 1,000/call), and S3 (`POST /?delete` XML with `Content-MD5`, 1,000/call).
+- **Split Read/Write `MultiTierLimiter` with AIMD & Shared Cooldown (`src/network/limiter.rs`):** Separated high-concurrency Read buckets from conservative per-provider Mutation buckets, added lock-free `cooldown_until_ms` / `mutation_cooldown_until_ms`, AIMD mutation rate halving on `429` / `403 userRateLimitExceeded`, and strict Google `403` `reason` classification.
+- **Backpressure-Aware Spillover (`src/routing/placement.rs`):** Added cooldown and queue-depth spillover in `PlacementEngine` (enabled by default for `MostAvailable`, opt-in for `CustomPriority`).
+- **Non-Blocking Cancellable Mount & Live Coalescer Telemetry (`src-tauri/src/main.rs`, `ui/src/`):** Released `state.mount` lock during hydration (`MountAttempt`, `cancel_mount`, 2s quit timeout, `WinFspMountGuard` coalescer drain), exposed `pending_uploads`, `pending_deletes`, and `throttled_accounts` to `Activity` and `TrayFlyout`, and replaced the connecting progress bar with the zero-dependency `dither` 3×3 grid loader (`ui/src/Spinner.tsx`).
+- **Argon2id + ChaCha20-Poly1305 Developer Unlock (`src/security/vault.rs`, `src/security/oauth.rs`, `src/main.rs`):** Sealed developer OAuth credentials with `Argon2id` + `ChaCha20-Poly1305` (`unlock_superuser_google_oauth`), added CLI `--superuser` / `UCLOUD_SUPERUSER` support, and added GUI **Developer Unlock** + `"How to generate Client Id and Client Secret?"` guide link.
+- **Redesigned Auth Success Screen, Feedback & Community Links (`src/security/oauth.rs`, `ui/src/App.tsx`):** Added `#000000` minimal loopback auth success HTML, **Feedback** (`submit_feedback` + 1-click `ucloudfs@gmail.com` copy) above **Reset App Data** in Settings, `★ Star on GitHub` highlighted text in the Drive card, and `Become a contributor` at the bottom of the Drive page.
+
+---
+
 ## [3.0.4] - 2026-12-04
 
 ### Added
