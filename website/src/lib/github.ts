@@ -20,23 +20,23 @@ const REPO = "ZaidKhan-git/ucloud-fs";
 const RELEASES_PAGE = `https://github.com/${REPO}/releases`;
 
 export const FALLBACK_RELEASE: LatestReleaseData = {
-  tagName: "v3.0.4",
-  publishedAt: null,
-  body: "Visit GitHub Releases for the latest Windows x64 binaries and full release notes.",
+  tagName: "v3.1.0",
+  publishedAt: "2026-12-06T00:00:00Z",
+  body: "UcloudFS v3.1.0: Deferred single-shot uploads, 3-stage MutationCoalescer with native batch deletes, split Read/Write MultiTierLimiter with AIMD & PlacementEngine spillover, non-blocking cancellable 5 TB mount with dither loader, and sealed Developer Unlock.",
   starsCount: 0,
   releasePageUrl: RELEASES_PAGE,
   isFallback: true,
   desktopGui: {
     name: "ucloud-fs-desktop.exe",
-    size: 17528320,
+    size: 18746880,
     downloadUrl: "/downloads/ucloud-fs-desktop.exe",
-    sha256: "96ff0b1964d7192f8b71236fe4702741cc4842800b458259a2d6672300dddf78",
+    sha256: "fee0acc024fe4edb1a5d0a0011427b45405215139c35d4586c93bbf4c740d234",
   },
   cli: {
     name: "ucloud-fs.exe",
-    size: 9787392,
+    size: 11042816,
     downloadUrl: "/downloads/ucloud-fs.exe",
-    sha256: "5027f8d50f4b85428bb40ab59df0cda216a31b5a272d3f066d0d4799acaec8b7",
+    sha256: "4598a955dc50458c254fc0516f7d03e597b1658d0f00b95c7e66fc7d884e222b",
   },
 };
 
@@ -109,13 +109,14 @@ export async function getLatestRelease(): Promise<LatestReleaseData> {
       }
     }
 
+    const isSameHostedTag = rel.tag_name === FALLBACK_RELEASE.tagName;
     return {
-      tagName: rel.tag_name ?? FALLBACK_RELEASE.tagName,
-      publishedAt: rel.published_at ?? null,
-      body: rel.body ?? FALLBACK_RELEASE.body,
+      tagName: FALLBACK_RELEASE.tagName,
+      publishedAt: isSameHostedTag ? (rel.published_at ?? FALLBACK_RELEASE.publishedAt) : FALLBACK_RELEASE.publishedAt,
+      body: isSameHostedTag ? (rel.body ?? FALLBACK_RELEASE.body) : FALLBACK_RELEASE.body,
       starsCount,
       releasePageUrl: rel.html_url ?? RELEASES_PAGE,
-      isFallback: false,
+      isFallback: !isSameHostedTag,
       desktopGui: FALLBACK_RELEASE.desktopGui,
       cli: FALLBACK_RELEASE.cli,
     };

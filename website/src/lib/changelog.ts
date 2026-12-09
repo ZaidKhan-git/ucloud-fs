@@ -39,10 +39,10 @@ export function getChangelogEntries(): ChangelogEntry[] {
   if (!target) {
     return [
       {
-        version: "v3.0.4",
-        date: null,
+        version: "v3.1.0",
+        date: "2026-12-06",
         summary: [
-          "3-step first-run Setup Wizard, 380x500 System Tray Flyout, single-instance lock, and standalone static MSVC build.",
+          "Deferred single-shot uploads, 3-stage MutationCoalescer with native batch deletes, split Read/Write AIMD limiter, and non-blocking cancellable mount.",
         ],
       },
     ];
